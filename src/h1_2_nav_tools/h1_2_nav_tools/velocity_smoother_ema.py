@@ -10,7 +10,7 @@ class VelocitySmootherEma(Node):
         self.declare_parameter("alpha_v", 0.4)
         self.declare_parameter("alpha_w", 0.4)
         self.declare_parameter("raw_cmd_topic", "/cmd_vel")
-        self.declare_parameter("priority_cmd_topic", "/cmd_vel_voice")
+        self.declare_parameter("priority_cmd_topic", "")
         self.declare_parameter("cmd_topic", "/cmd_vel_smooth")
         self.declare_parameter("cmd_rate", 30.0)
         self.declare_parameter("stop_counter", 3)
@@ -34,9 +34,9 @@ class VelocitySmootherEma(Node):
         self.last_priority_time = None
 
         self.create_subscription(Twist, self.get_parameter("raw_cmd_topic").value, self.twist_callback, 10)
-        self.create_subscription(
-            Twist, self.get_parameter("priority_cmd_topic").value, self.priority_twist_callback, 10
-        )
+        priority_topic = self.get_parameter("priority_cmd_topic").value.strip()
+        if priority_topic:
+            self.create_subscription(Twist, priority_topic, self.priority_twist_callback, 10)
         self.pub = self.create_publisher(Twist, self.get_parameter("cmd_topic").value, 10)
         rate = max(float(self.get_parameter("cmd_rate").value), 1.0)
         self.create_timer(1.0 / rate, self.update)

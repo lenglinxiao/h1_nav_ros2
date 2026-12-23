@@ -1,0 +1,19 @@
+h1_2_voice_control:
+  ros__parameters:
+    device:
+      serial_port: "/dev/wheeltec_mic"
+      microphone: "plughw:CARD=XFMDPV0018,DEV=0"
+      speaker: "plughw:CARD=Device,DEV=0"
+    tts:
+      enabled: true
+      voice_name: "x4_lingxiaoying_em_v2"
+      volume: 80
+      speed: 50
+      pitch: 50
+      timeout_sec: 30
+      cache_enabled: false
+    wakeup:
+      enabled: false
+    asr:
+      enabled: false
+      listen_sec: 6

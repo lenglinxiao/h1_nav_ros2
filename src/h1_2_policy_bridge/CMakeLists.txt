@@ -52,7 +52,10 @@ if(BUILD_TESTING)
  target_link_libraries(h1_policy_node_integration_test h1_policy_node_impl OpenSSL::Crypto)
  set_target_properties(h1_policy_node_integration_test PROPERTIES BUILD_RPATH "${UNITREE_SDK2_ROOT}/thirdparty/lib/${CMAKE_SYSTEM_PROCESSOR}")
  add_test(NAME node_integration COMMAND h1_policy_node_integration_test ${H1_POLICY_TEST_MODEL_PATH})
- set_tests_properties(node_integration PROPERTIES ENVIRONMENT "ROS_LOG_DIR=${CMAKE_CURRENT_BINARY_DIR}/ros-log;ROS_LOCALHOST_ONLY=1;ROS_DOMAIN_ID=73;RMW_IMPLEMENTATION=rmw_fastrtps_cpp")
+ add_test(NAME remote_pd_diagnostics COMMAND h1_policy_node_integration_test ${H1_POLICY_TEST_MODEL_PATH} --remote-only)
+ set_tests_properties(node_integration remote_pd_diagnostics PROPERTIES
+   ENVIRONMENT "ROS_LOG_DIR=${CMAKE_CURRENT_BINARY_DIR}/ros-log;ROS_LOCALHOST_ONLY=1;ROS_DOMAIN_ID=73;RMW_IMPLEMENTATION=rmw_fastrtps_cpp"
+   RESOURCE_LOCK policy_node_fixture)
  add_executable(h1_policy_hardware_test test/hardware_test.cpp)
  target_include_directories(h1_policy_hardware_test PRIVATE include ${UNITREE_SDK2_ROOT}/include)
  add_test(NAME hardware COMMAND h1_policy_hardware_test)

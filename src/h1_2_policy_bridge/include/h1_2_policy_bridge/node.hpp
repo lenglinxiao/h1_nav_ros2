@@ -24,6 +24,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -104,6 +105,9 @@ PolicyNode(const rclcpp::NodeOptions& options, std::unique_ptr<LowLevelIo> io, s
   navigation_enabled_ = declare_parameter<bool>("enable_navigation_commands", false, startup_parameter_descriptor());
   continuous_navigation_ = declare_parameter<bool>("continuous_policy_navigation", false, startup_parameter_descriptor());
   remote_velocity_enabled_ = declare_parameter<bool>("enable_remote_velocity", false, startup_parameter_descriptor());
+  remote_straight_only_ = declare_parameter<bool>("remote_straight_only", false, startup_parameter_descriptor());
+  if (remote_straight_only_ && !remote_velocity_enabled_)
+    throw std::runtime_error("remote_straight_only requires enable_remote_velocity");
   if (continuous_navigation_ && (!hardware_ || !navigation_enabled_ || joint_command_mode_ != "position_pd" || max_policy_steps_ != 0 || protection_profile_ != "train_20261106"))
     throw std::runtime_error("continuous navigation requires hardware, navigation enabled, position_pd and zero diagnostic budget");
   max_policy_seconds_ = declare_parameter<double>("max_policy_seconds", 0.0, startup_parameter_descriptor());
@@ -116,10 +120,12 @@ PolicyNode(const rclcpp::NodeOptions& options, std::unique_ptr<LowLevelIo> io, s
   lock_.acquire(domain);
   auto topic = declare_parameter<std::string>("cmd_vel_topic", "/cmd_vel_final", startup_parameter_descriptor());
   max_linear_speed_ = declare_parameter<double>("max_linear_speed", 0.2, startup_parameter_descriptor());
+  max_lateral_speed_ = declare_parameter<double>("max_lateral_speed", 0.15, startup_parameter_descriptor());
   max_angular_speed_ = declare_parameter<double>("max_angular_speed", 0.5, startup_parameter_descriptor());
   if (!std::isfinite(max_linear_speed_) || max_linear_speed_ <= 0 || max_linear_speed_ > 0.2 ||
+      !std::isfinite(max_lateral_speed_) || max_lateral_speed_ <= 0 || max_lateral_speed_ > 0.3 ||
       !std::isfinite(max_angular_speed_) || max_angular_speed_ <= 0 || max_angular_speed_ > 0.5)
-    throw std::runtime_error("navigation speed limits must be within 0..0.2 m/s and 0..0.5 rad/s");
+    throw std::runtime_error("speed limits must be within 0..0.2 m/s forward, 0..0.3 m/s lateral and 0..0.5 rad/s");
   io_->start(domain, interface, [this](const LS& msg) {
       std::lock_guard<std::mutex> l(mutex_);
 
@@ -209,7 +215,8 @@ PolicyNode(const rclcpp::NodeOptions& options, std::unique_ptr<LowLevelIo> io, s
   }
   services_.push_back(create_service<std_srvs::srv::Trigger>("~/status", [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>, std::shared_ptr<std_srvs::srv::Trigger::Response> res) {
     h1_policy::State state; uint8_t machine = 0, pr = 0;
-    bool valid = read(state, machine, pr);
+    h1_policy::RemoteAxes axes;
+    bool valid = read(state, machine, pr, nullptr, nullptr, &axes);
     const char* mode = "Fault";
     switch (controller_.mode()) {
       case h1_policy::Mode::Passive: mode = "Passive"; break;
@@ -253,6 +260,17 @@ PolicyNode(const rclcpp::NodeOptions& options, std::unique_ptr<LowLevelIo> io, s
         << " shadow=" << (shadow_ ? "true" : "false")
         << " publisher_present=" << (io_->output_present() ? "true" : "false")
         << " write_count=" << write_count_ << " state=" << (valid ? "valid" : "invalid");
+    if (valid && axes.valid)
+      out << " remote_ly=" << axes.ly << " remote_rx=" << axes.rx;
+    if (last_remote_pd_) {
+      const auto& sample = *last_remote_pd_;
+      out << " last_remote_pd_tick=" << sample.tick
+          << " last_remote_pd_writes=" << sample.write_count
+          << " last_remote_pd_ly_rx=" << sample.ly << "," << sample.rx
+          << " last_remote_pd_cmd=" << sample.cmd[0] << "," << sample.cmd[1] << "," << sample.cmd[2]
+          << " last_remote_pd_gyro_z=" << sample.gyro_z
+          << " last_remote_pd_leg_error=" << sample.left_error << "," << sample.right_error;
+    }
     res->success = true; res->message = out.str();
   }));
   if (hardware_) {
@@ -406,12 +424,14 @@ void publish_readiness() {
 }
 double now_seconds() const { return clock_(); }
 bool read(
-  h1_policy::State& s, uint8_t& machine, uint8_t& pr, double* sample_received = nullptr, uint32_t* sample_tick = nullptr
+  h1_policy::State& s, uint8_t& machine, uint8_t& pr, double* sample_received = nullptr, uint32_t* sample_tick = nullptr,
+  h1_policy::RemoteAxes* remote = nullptr
   ){
   std::lock_guard<std::mutex> l(mutex_);
-  return read_locked(s, machine, pr, sample_received, sample_tick);
+  return read_locked(s, machine, pr, sample_received, sample_tick, remote);
 }
-bool read_locked(h1_policy::State& s, uint8_t& machine, uint8_t& pr, double* sample_received = nullptr, uint32_t* sample_tick = nullptr) {
+bool read_locked(h1_policy::State& s, uint8_t& machine, uint8_t& pr, double* sample_received = nullptr,
+    uint32_t* sample_tick = nullptr, h1_policy::RemoteAxes* remote = nullptr) {
   if (fault_.pending()) return false;
   if (!has_state_ || now_seconds() < received_ || now_seconds() - received_ > .1 || (hardware_ && !progress_.fresh(now_seconds()))) return false;
   LS msg = state_msg_;
@@ -433,6 +453,7 @@ bool read_locked(h1_policy::State& s, uint8_t& machine, uint8_t& pr, double* sam
   for(int i = 0; i < 3; i++) s.gravity[i] = g[i];
   if (sample_received) *sample_received = received_;
   if (sample_tick) *sample_tick = msg.tick();
+  if (remote) h1_policy::decode_remote_axes(msg.wireless_remote(), *remote);
   return true;
 }
 void tick(){
@@ -458,31 +479,32 @@ void tick(){
   uint8_t machine = 0, pr = 0;
   double sample_received = 0;
   uint32_t sample_tick = 0;
-  if(!read(s, machine, pr, &sample_received, &sample_tick)) {
+  h1_policy::RemoteAxes remote;
+  if(!read(s, machine, pr, &sample_received, &sample_tick, &remote)) {
     if (hardware_) inhibit(); else { controller_.fault(); active_ = false; }
     RCLCPP_ERROR(get_logger(), "LowState stale or invalid; publication stopped, manual recovery required");
     return;
   }
   h1_policy::Command cached_command;
   double cached_command_at = 0;
-  h1_policy::RemoteAxes remote;
   {
     std::lock_guard<std::mutex> l(mutex_);
     cached_command = cmd_;
     cached_command_at = cmd_at_;
-    h1_policy::decode_remote_axes(state_msg_.wireless_remote(), remote);
   }
   const bool navigation_fresh = command_fresh(cached_command_at) && cached_command_at > ready_since_;
   const auto arbitration = h1_policy::arbitrate_velocity(
       cached_command, navigation_fresh, remote, true, remote_velocity_enabled_,
-      static_cast<float>(max_linear_speed_), static_cast<float>(max_angular_speed_));
+      static_cast<float>(max_linear_speed_), static_cast<float>(max_angular_speed_), .05f,
+      remote_straight_only_, static_cast<float>(max_lateral_speed_));
   remote_active_ = arbitration.remote_active;
   remote_source_ = arbitration.source;
-  auto c = hardware_ ? h1_policy::Command{0, 0, 0} : cached_command;
+  auto c = (hardware_ || remote_straight_only_) ? h1_policy::Command{0, 0, 0} : cached_command;
   const bool nav_allowed = hardware_ && navigation_enabled_ && continuous_navigation_ && ready_ && navigation_fresh;
   const bool remote_allowed = hardware_ && remote_velocity_enabled_ &&
       controller_.mode() == h1_policy::Mode::ArmHold && gate_.authorized() &&
-      transition_ == Transition::None && remote_active_;
+      transition_ == Transition::None && (remote_active_ ||
+      (remote_straight_only_ && arbitration.source == h1_policy::VelocitySource::Remote));
   if (nav_allowed || remote_allowed) c = arbitration.command;
   if (!std::isfinite(cached_command_at) || (cached_command_at > 0 &&
       (now_seconds() < cached_command_at || now_seconds() - cached_command_at > .4))) {
@@ -493,7 +515,7 @@ void tick(){
       return;
     }
   c[0] = std::clamp(c[0], static_cast<float>(-max_linear_speed_), static_cast<float>(max_linear_speed_));
-  c[1] = 0;
+  c[1] = std::clamp(c[1], static_cast<float>(-max_lateral_speed_), static_cast<float>(max_lateral_speed_));
   c[2] = std::clamp(c[2], static_cast<float>(-max_angular_speed_), static_cast<float>(max_angular_speed_));
   last_policy_command_ = controller_.mode() == h1_policy::Mode::ArmHold ? c : h1_policy::Command{0, 0, 0};
   try{
@@ -640,6 +662,16 @@ void tick(){
       if (next_release) release_ = std::move(next_release);
     } else if (!io_->write(out)) throw std::runtime_error("LowCmd write failed");
     ++write_count_;
+    // Preserve the most recent applied remote sample after the stick returns to center.
+    if (remote_allowed && controlled_pd() && controller_.mode() == h1_policy::Mode::ArmHold &&
+        transition_ == Transition::None) {
+      RemotePdSample sample{sample_tick, write_count_, remote.ly, remote.rx, c, s.gyro[2], 0.f, 0.f};
+      for (int i = 0; i < 6; ++i) {
+        sample.left_error = std::max(sample.left_error, std::abs(control.q[i] - s.q[i]));
+        sample.right_error = std::max(sample.right_error, std::abs(control.q[6 + i] - s.q[6 + i]));
+      }
+      last_remote_pd_ = sample;
+    }
     if (limited && (++limited_frames_ == 1 || limited_frames_ % 50 == 0))
       RCLCPP_WARN(get_logger(), "position PD sample torque projection limited_frames=%lu policy_joint=%d raw_q=%g projected_q=%g sample_tau=%g; motor torque is not guaranteed", static_cast<unsigned long>(limited_frames_), limited_joint, raw_q, control.q[limited_joint], control.tau[limited_joint]);
     if (controlled_pd()) {
@@ -678,8 +710,8 @@ bool guard_armed_ = false;
 h1_policy::TickProgress progress_;
 bool hardware_ = false, output_enabled_ = false, debug_confirmed_ = false, exclusive_confirmed_ = false, shadow_ = false;
 double max_policy_seconds_ = 0, policy_deadline_ = 0;
-  bool navigation_enabled_ = false, continuous_navigation_ = false, ready_ = false, remote_velocity_enabled_ = false;
-double max_linear_speed_ = 0.2, max_angular_speed_ = 0.5;
+  bool navigation_enabled_ = false, continuous_navigation_ = false, ready_ = false, remote_velocity_enabled_ = false, remote_straight_only_ = false;
+double max_linear_speed_ = 0.2, max_lateral_speed_ = 0.15, max_angular_speed_ = 0.5;
 double ready_since_ = 0;
 unsigned shadow_ticks_ = 0;
 Transition transition_ = Transition::None;
@@ -699,6 +731,14 @@ mutable std::mutex mutex_;
 LS state_msg_{};
 double received_ = 0, cmd_at_ = 0;
 h1_policy::Command cmd_{}, last_policy_command_{};
+struct RemotePdSample {
+  uint32_t tick;
+  uint64_t write_count;
+  float ly, rx;
+  h1_policy::Command cmd;
+  float gyro_z, left_error, right_error;
+};
+std::optional<RemotePdSample> last_remote_pd_;
   h1_policy::VelocitySource remote_source_ = h1_policy::VelocitySource::Zero;
   bool remote_active_ = false;
 std::function<double()> clock_;

@@ -58,12 +58,23 @@ def is_managed_rviz_command(argv):
     return command == ["launch", "h1_2_slam_bringup", "h1_2_nav2_rviz.launch.py"]
 
 
+def is_managed_rviz_supervisor_command(argv):
+    """Recognize only our route-aware supervisor for safe close handling."""
+    parts = [os.fsdecode(part) for part in argv]
+    return (
+        len(parts) in (3, 4)
+        and Path(parts[0]).name == "bash"
+        and Path(parts[1]) == Path(__file__).resolve().with_name("ai_pc_start_rviz.sh")
+        and parts[2] in ("online", "offline")
+        and (len(parts) == 3 or parts[3] in ("unitree", "policy"))
+    )
+
+
 def select_unique_managed_rviz_pid(candidates):
-    matches = {
-        pid
-        for pid, sid, pgid, argv in candidates
-        if pid > 1 and sid == pid and pgid == pid and is_managed_rviz_command(argv)
-    }
+    leaders = [(pid, argv) for pid, sid, pgid, argv in candidates if pid > 1 and sid == pid and pgid == pid]
+    # A supervised RViz launch has its own session too. Its supervisor owns shutdown.
+    supervisors = {pid for pid, argv in leaders if is_managed_rviz_supervisor_command(argv)}
+    matches = supervisors or {pid for pid, argv in leaders if is_managed_rviz_command(argv)}
     return next(iter(matches)) if len(matches) == 1 else None
 
 
@@ -71,7 +82,8 @@ def _is_managed_rviz_process(pid):
     if pid <= 1 or os.getsid(pid) != pid or os.getpgid(pid) != pid:
         return False
     argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(bytes((0,)))
-    return is_managed_rviz_command([part for part in argv if part])
+    cleaned = [part for part in argv if part]
+    return is_managed_rviz_command(cleaned) or is_managed_rviz_supervisor_command(cleaned)
 
 
 def discover_managed_rviz_pid():

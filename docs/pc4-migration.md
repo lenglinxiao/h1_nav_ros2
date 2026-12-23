@@ -1,6 +1,26 @@
 # PC4 部署操作
 
+## 外接 AIC8800
+
+2026-12-22 21:31 CST 验收一次正常联网。PC4 的 `journalctl -k -b` 显示 21:29:25 匹配 a69c:5721 的 quirk，随后出现 2357:0147 与 aic8800_fdrv。NetworkManager 于 21:29:33 激活外接接口。上位机 `ping -I wlp0s20f3 -c 16 192.168.8.11` 全部收到回复，SSH 成功，8765 首页返回 HTTP 200。上次 syslog 在 20:19:54 后中断，未见无线断开原因，不能据此断定断电或驱动故障。
+
+2026-12-21，PC4 的 USB 口 `1-1.1` 在 AIC 存储模式 `a69c:5721` 弹出后未再次枚举。此前 12 月 19 日成功切换为 `2357:0147`，接口为 `wlxf8ce21a128bf`。板载 `wlo1` 与此无关。仅凭 eject 报错不能判断失败，两次都有类似报错。
+
+本次 `journalctl -k -b` 和 `/proc/{171,175,441}/stack` 显示 USB 移除卡在 del_gendisk，udev 在 sd_release 中调用 scsi_set_medium_removal，阻塞于 blk_queue_enter。PC4 的 `/usr/src/linux-6.5.2` 中 usb.c、scsiglue.c 和 scsi_ioctl.c 确认小写 l 会对该设备跳过此命令。已在 `/etc/modprobe.d/pc4-aic8800.conf` 设置 `options usb_storage quirks=a69c:5721:l`，保留原 eject 规则。运行时参数已写入，只对新探测生效。
+
+完整重建会引入其他网卡规则变更，故保留原启动镜像前段，在主 cpio 归档追加单个配置并用 zstd 重新压缩。用 unmkinitramfs 和 diff -qr 比较解包内容，仅增加该文件。modprobe -C 读取镜像配置通过，cmp 确认落盘一致。PC4 的 `/root/aic8800-20261221-172100-q9mO/` 保存原 initrd、aic.rules 和 SHA256SUMS。回退时核对当前镜像哈希，仍匹配时恢复原同名镜像并移除新增配置，保留后续其他改动。
+
+部署当时用户要求暂不重启。复查命令包括 `cat /sys/module/usb_storage/parameters/quirks`、`journalctl -k -b`、`lsmod | grep aic` 和 `nmcli dev`。确认出现 2357:0147、aic8800_fdrv 和外接接口，无相应线程阻塞，再核对 Jarvis 连接与有线路由。本次启动验收见本节开头。见[任务](../tasks/20261221-pc4-aic8800.md)。
+
+## 其他部署记录
+
+2026-11-28：Livox 启动报 CycloneDDS 无法打开 `cyclonedds_pc4.xm`。PC4 `~/.bashrc:124` 的文件名缺少末尾 `l`，已修正为现存的 `cyclonedds_pc4.xml`，原文件备份至 `/home/unitree/.bashrc.before_cyclonedds_20261128_161337_347020`。远端 diff 确认仅该行变化；`bash -n` 通过，XML 可解析且绑定 `eth0`，当时该接口 UP。未 source 完整 `.bashrc` 或启动 Livox，实际话题发布未验证；已经打开的终端需手动更新变量或新开终端。
+
 PC4 的网络地址和接口可能随现场连接变化，启动前用 `ip -brief address` 确认实际活跃接口。当前部署检查中只有 `eth0` 活跃（`192.168.123.164`），原配置绑定的 WiFi 接口已不存在，导致 Cyclone DDS 无法创建 ROS 节点；`config/cyclonedds_pc4.xml` 当前绑定 `eth0`。Web 使用 `8765`，心跳使用 `8766`；不要仅凭历史 IP 假设 WiFi 仍连接。现场启动 Livox 驱动后，`/livox/lidar` 与 `/livox/imu` 曾有持续数据；这说明当时话题链路可用，不作为当前状态保证。
+
+2026-12-21 处理 11 月曾出现的 AX211 重启后消失问题。PC4 内核为 `6.5.2-rt8`，PCI 能枚举 `8086:51f1`，但按 PCI 别名运行 `modprobe -n -v -b` 时，黑名单阻止了自动加载。已备份至 PC4 的 `/root/ax211-20261221-171545-qRqI/blacklist.conf`，仅注释 `/etc/modprobe.d/blacklist.conf` 第 58 行的 `blacklist iwlwifi`。用 `unmkinitramfs` 检查当前启动镜像，未包含该屏蔽项，无需重建。
+
+修改后同一模拟加载命令列出驱动，执行 `modprobe iwlwifi` 后 PCI 已绑定，`nmcli` 显示 `wlo1` 可扫描到 H1_2068，等待认证。未扫到 Jarvis，其两份连接配置均绑定其他接口。上位机管理路由仍走 eth0。未改变连接配置，未重启，待下次正常开机用 `lspci -nnk -s 00:14.3` 和 `nmcli dev` 确认自动加载及连接。
 
 PC4 用户的 `~/.bashrc` 还会加载旧 Go2 工作区，并将 `CYCLONEDDS_URI` 指向 `/home/unitree/slam_config/cyclone_go2_B2_ws/cyclonedds.xml`；该文件绑定已经不存在的 `wlxf8ce21a12bfe`。启动 H1-2 所用的 Livox 驱动时，仅为本进程覆盖 DDS 配置，使用 PC4 当前活动的 `eth0`：
 
@@ -9,6 +29,16 @@ RMW_IMPLEMENTATION=rmw_cyclonedds_cpp ROS_DOMAIN_ID=0 ROS_LOCALHOST_ONLY=0 CYCLO
 ```
 
 此写法不会更改用户全局 shell 配置；不要在没有确认 Go2 工作区用途前替换其 `.bashrc` DDS 设置。2026-11-16 已在 PC4 用相同环境运行 `ros2 launch ... --show-args`，解析成功；尚需在驱动进程正常启动后检查 `/livox/lidar` 与 `/livox/imu` 是否持续发布。
+
+在已加载 ROS 环境的交互终端查询 PC4 ROS 图时，也要对单条命令覆盖旧 Go2 DDS 配置：
+
+```bash
+env RMW_IMPLEMENTATION=rmw_cyclonedds_cpp ROS_DOMAIN_ID=0 ROS_LOCALHOST_ONLY=0 \
+  CYCLONEDDS_URI=file:///home/unitree/h1_nav2_ros2_ws/config/cyclonedds_pc4.xml \
+  ros2 topic list
+```
+
+2026-11-20 PC4 验证：不带覆盖的 `ros2 topic list` 因 `~/.bashrc` 指向失效接口 `wlxf8ce21a12bfe` 而无法创建节点；按上面的环境运行后 ROS 图查询成功。加载 `install/setup.bash` 仍报告 `h1_2_loco_bridge/local_setup.bash` 缺失，原因是该环境钩子的符号链接指向开发机 `/home/llx/.../build`；`ros2 pkg executables h1_2_loco_bridge` 因此找不到包。应先在 PC4 source Humble 与 Unitree ROS 工作区后，在 PC4 本机重建该包，再 source 当前 workspace；不要把开发机的 symlink-install 产物复制到 PC4。
 
 首次部署前，确认依赖安装和 SDK/Unitree ROS 工作区已经准备好。以 PC4 用户运行：
 
@@ -55,16 +85,17 @@ journalctl --user -u h1-2-web.service -f
 
 当前 Linux AI PC 已注册本地 RViz 启动器。刷新 Web 后点击“打开本机 RViz”即可自动配置 ROS 与 DDS 并打开窗口；首次点击需要允许浏览器打开 `H1 Local RViz`。模式可选在线、离线或跟随运行模式；重复点击会尝试将已有 RViz 窗口切到前台，不会切换已有窗口的模式，切换模式前先关闭已有窗口。当前窗口激活已在 X11 桌面验证。其他 Linux 上位机需先在本地工程运行 `bash scripts/ai_pc_install_rviz_handler.sh`，并调整 `config/cyclonedds_ai_pc.xml` 的网卡名称。Windows 尚未配置该启动器。
 
-也可以在 AI PC 终端 source 本地 ROS 2 与工程环境，设置相同 domain 并指定 AI PC 的 WiFi DDS 文件。以下命令只启动本地 RViz：
+#### RViz 自动选择有线或 Wi-Fi
+
+「打开本机 RViz」及 `scripts/ai_pc_start_rviz.sh` 都按上位机到 PC4 的接口和路由选择 DDS 配置。有线可用时走 `enp43s0` 到 PC4 `192.168.123.164`，否则在可用时走 `wlp0s20f3` 到 PC4 `192.168.8.11`。运行中选中的接口变化时，上位机启动器重新启动自己的 RViz 窗口。切换期间地图显示会短暂中断。
+
+PC4 的 `config/cyclonedds_pc4.xml` 保留 `eth0`，并将 PC4 的 `wlxf8ce21a128bf` 加为可选接口。PC4 保持原 `H1_2_DDS_CONFIG` 路径，下次正常启动相关 ROS 2 进程时读取新版 XML。当前上位机与 PC4 无线地址分别为 `192.168.8.5` 和 `192.168.8.11`，更换无线地址时，须同步对应的发现 peer、Fast DDS 白名单和启动器的链路目标。配置和验收见 [RViz 网络切换计划](h1_2-rviz-network/plan.md)。
+
+也可以在 AI PC 终端直接运行以下命令，使用同一自动选择逻辑：
 
 ```bash
-source /opt/ros/humble/setup.bash
-source ~/h1_nav2_ros2_ws/install/setup.bash
-export ROS_DOMAIN_ID=0
-export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
-export ROS_LOCALHOST_ONLY=0
-export CYCLONEDDS_URI=file:///home/llx/h1_nav2_ros2_ws/config/cyclonedds_ai_pc.xml
-ros2 launch h1_2_slam_bringup h1_2_nav2_rviz.launch.py mode:=online
+cd ~/h1_nav2_ros2_ws
+bash scripts/ai_pc_start_rviz.sh online unitree
 ```
 
 当前 Web 运控入口修复已部署，用户可按以下步骤验证挥手动作：
@@ -111,3 +142,21 @@ systemctl --user disable --now h1-2-web.service
 rm -f ~/.config/systemd/user/h1-2-web.service
 systemctl --user daemon-reload
 ```
+
+### 2026-11-28 在线建图时保存地图被拒绝
+
+- PC4 8765 的 GET 状态显示 Web 自己启动的 Unitree 在线导航正在运行，`external=false`，巡航空闲。真实 launch PID 15457 与导航 PID 标记一致。保存 2D/3D 的按钮同样请求 `/api/navigation/start`，旧代码在区分保存模式前误把有效 PID 标记当成外部导航，导致拒绝。
+- 本地将保存分支移到重复启动检查之前。真实导航启动先查 Web 自己的子进程，再查外部 PID。模拟测试确认 2D/3D 保存可启动，两个重复导航检查继续拒绝；40 项相关静态检查通过。全跑时另外两项历史 README 文案断言失败，本次未改 README。
+- 未重启 PC4 Web、未部署修复、未写现场地图。在线建图保持运行；如需当前地图，可以从 PC4 运行 `./run_ai_slam_nav.sh mode=save_map map_prefix=maps/<新文件名前缀>`，保存脚本在导航互斥锁之前处理。下一次安全停机后再发布 Web 修复。
+
+2026-11-28 16:44 CST 用户要求切新版。PC4 已暂存仅含地图保存分支顺序修复的 `releases/web-map-save-fix-20261128/h1_2_nav_web_gui.py`，SHA256 `7d8147d964fcb66ea4b58c7557a98e4077ad99806553dc20dd43e2a1f3ef416d`。在 PC4 用模拟进程验证 2D/3D 保存均走各自分支，重复导航仍拒绝。8765 仍在运行 Unitree 在线建图，巡航 idle、实机点动关闭，可见现有 arm_sdk 写入端为 1。当前 Web unit 使用 `KillMode=control-group`，重启会结束正在建图的进程。未替换现有文件，待确认结束建图或观测到自然停止后再备份、原子替换 Web 文件、重启并 GET 验收。
+
+2026-11-28 16:50 CST 用户确认可结束当前建图。复核 Unitree 在线、巡航 idle、无点动或 Policy 后，`./stop_ai_slam_nav.sh` 成功退出，8765 状态确认导航已停且可见 arm_sdk 写入端归零。将原 Web 模块备份到 `releases/web-map-save-fix-20261128/h1_2_nav_web_gui.before.py`，安装暂存版本并重启 `h1-2-web.service`。主服务 active，PID 18156，首页 HTTP 200，任务「伸手开门」仍可读取。安装文件哈希与暂存一致。未重新启动导航或触发实际保存。回退时确认无活动控制和导航，恢复备份模块并重启 Web。
+
+### 2026-11-28 离线导航启动异常与导航锁
+
+日志首错 `name 'false' is not defined`。板端 Nav2 Humble 对传入的 `use_composition` 求值 `not <value>`，离线启动传入的小写 `false` 导致异常。launch 退出后，现场在同一会话 25652 中仍有状态发布、定位适配及 lifecycle 子进程。子进程继承了导航锁的 fd 9，再次启动因此被拒。修复范围为向 Nav2 传入规范布尔值、启动器在 launch 退出后清理自己会话中的残留节点并释放锁。验证使用离线表达式求值和模拟异常子进程，板端操作仅清理这次已失败的会话。
+
+- 17:19 CST 已在 PC4 清理失败会话 25652 的 10 个确认身份的子进程，仅处理该进程组；未发现 Unitree 控制 daemon、Policy 或 arm_sdk 写入端。导航锁实取成功，旧 backend 标记已移除。
+- 下载前备份在 `releases/offline-launch-fix-20261128/before/`。启动脚本 SHA256 `4f7fd71b7ffd952e0e62cfa96ad6d4896171900b1a01f75c1963d4b89aae6d20`，离线 launch SHA256 `5ecaff2939c5182a5530b31544bf06a2f23fc3c7a2556336bdafa4e99ea45cb5`。板端 Humble 直接求值复现小写失败、标准值成功，部署后 `ros2 launch ... --show-args` 通过。本机 50 项定向检查、模拟异常 launch 有活子进程时的清理与释放锁通过。
+- 当前任务 `kaimen.json` 实查为 `camera_init`，点位为 A、B 和小写 start。离线导航仍需与所选地图匹配的 `map` 点位。未启动真机导航、未修改点位/地图、未发动作，离线运行待现场验收。

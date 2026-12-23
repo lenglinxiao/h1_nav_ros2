@@ -1,0 +1,30 @@
+# 左臂屈肘低位前伸，四指朝上、掌心朝前，做停止手势。仅用于独立程序 --left-stop。
+# 时间、限速和增益与 grab_pull.yaml 相同。
+
+timing:
+  control_period: 0.02
+  takeover_duration: 1.0
+  handback_duration: 2.0
+  abort_handback_duration: 1.0
+
+limits:
+  max_joint_velocity: 0.5
+
+right_arm_gains:
+  kp: [120.0, 120.0, 120.0, 80.0, 50.0, 50.0, 50.0]
+  kd: [2.0, 2.0, 2.0, 1.5, 1.0, 1.0, 1.0]
+  tau_ff: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+left_arm_gains:
+  kp: [120.0, 120.0, 120.0, 80.0, 50.0, 50.0, 50.0]
+  kd: [2.0, 2.0, 2.0, 1.5, 1.0, 1.0, 1.0]
+  tau_ff: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+waist_gains:
+  kp: 200.0
+  kd: 2.0
+  tau_ff: 0.0
+
+poses:
+  left_stop:
+    joints: [-0.283, 0.160, 0.440, -0.235, 1.332, -0.355, 1.205]

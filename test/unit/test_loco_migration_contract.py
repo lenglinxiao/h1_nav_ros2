@@ -23,6 +23,13 @@ class LocoMigrationContractTest(unittest.TestCase):
         self.assertIn('client.StopMove();\n  close(sock);', daemon)
         self.assertIn('"Control command timeout; StopMove ret="', daemon)
 
+    def test_onnx_armhold_keeps_accepting_cruise_velocity(self):
+        daemon = (BRIDGE / "src" / "h1_2_loco_udp_daemon.cpp").read_text()
+        self.assertIn("armhold_accepts_velocity.store(true)", daemon)
+        self.assertIn("!armhold_accepts_velocity.load()", daemon)
+        self.assertIn("started = false;\n          timed_out = true;\n          armhold_accepts_velocity.store(true);", daemon)
+        self.assertEqual(daemon.count("armhold_accepts_velocity.store(false)"), 3)
+
     def test_sdk_interface_is_separate_and_loopback_udp_is_fixed(self):
         launch = (BRIDGE / "launch" / "h1_2_loco_bridge.launch.py").read_text()
         velocity = (BRIDGE / "src" / "cmd_vel_to_h1_2_loco.cpp").read_text()

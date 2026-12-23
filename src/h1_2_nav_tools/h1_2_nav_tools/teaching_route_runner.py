@@ -13,7 +13,6 @@ from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-from std_msgs.msg import Int32
 from tf2_ros import Buffer, TransformListener
 
 from .route_activity_guard import RouteActivityGuard
@@ -47,7 +46,6 @@ class TeachingRouteRunner(Node):
         self.declare_parameter("default_trigger_radius", 0.45)
         self.declare_parameter("gesture_service_name", "/h1_2_loco/execute_gesture")
         self.declare_parameter("gesture_timeout_sec", 20.0)
-        self.declare_parameter("voice_feedback_topic", "/h1_2/voice_feedback")
         self.declare_parameter("stop_cmd_topic", "/cmd_vel")
         self.declare_parameter("event_wait_sec", 0.5)
         self.declare_parameter("frame_id", "map")
@@ -102,7 +100,6 @@ class TeachingRouteRunner(Node):
         self.action_client = ActionClient(self, FollowPath, self.get_parameter("follow_path_action").value)
         self.gesture_client = self.create_client(ExecuteGesture, self.get_parameter("gesture_service_name").value)
         self.cmd_pub = self.create_publisher(Twist, self.get_parameter("cmd_topic").value, 10)
-        self.voice_pub = self.create_publisher(Int32, self.get_parameter("voice_feedback_topic").value, 10)
         self.stop_cmd_pub = self.create_publisher(Twist, self.get_parameter("stop_cmd_topic").value, 10)
         self.teaching_path_pub = self.create_publisher(
             Path,
@@ -395,7 +392,6 @@ class TeachingRouteRunner(Node):
             "point": point_name,
             "path_index": nearest_index,
             "gesture": str(raw.get("gesture", "")).strip(),
-            "voice_code": raw.get("voice_code", None),
         }
 
     @staticmethod
@@ -649,7 +645,6 @@ class TeachingRouteRunner(Node):
             self.last_message = "Teaching route stopped."
             return
         self.publish_stop_command()
-        self.publish_voice_code(event.get("voice_code"))
         gesture = event.get("gesture", "")
         if not gesture:
             self.state = "waiting"
@@ -673,18 +668,6 @@ class TeachingRouteRunner(Node):
             self.gesture_timeout_sec,
             lambda: self.gesture_timeout_callback(future, event, gesture),
         )
-
-    def publish_voice_code(self, voice_code):
-        if voice_code is None or voice_code == "":
-            return
-        try:
-            code = int(voice_code)
-        except (TypeError, ValueError):
-            self.get_logger().warn(f"Invalid voice_code skipped: {voice_code}")
-            return
-        message = Int32()
-        message.data = code
-        self.voice_pub.publish(message)
 
     def gesture_result_callback(self, future, event, gesture):
         if future is not self.active_gesture_future:

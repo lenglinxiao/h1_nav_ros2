@@ -2,6 +2,7 @@
 set -eo pipefail
 
 WORKSPACE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export H1_2_NAV_WS="${H1_2_NAV_WS:-${WORKSPACE_DIR}}"
 RUNTIME_PROFILE="${H1_2_RUNTIME_PROFILE:-legacy}"
 NETWORK_INTERFACE="${H1_2_NETWORK_INTERFACE:-}"
 if [[ "${RUNTIME_PROFILE}" == "pc4" && -z "${NETWORK_INTERFACE}" ]]; then
@@ -45,14 +46,32 @@ source_ros_environment() {
   source /opt/ros/humble/setup.bash
   source "${UNITREE_ROS_SETUP}"
   source "${WORKSPACE_DIR}/install/setup.bash"
+  # PC4 keeps the new route daemon and runner ahead of the older main install.
+  if [[ -n "${H1_2_ARRIVAL_OVERLAY:-}" ]]; then
+    export AMENT_PREFIX_PATH="${H1_2_ARRIVAL_OVERLAY}${AMENT_PREFIX_PATH:+:$AMENT_PREFIX_PATH}"
+  fi
+  if [[ -n "${H1_2_ARRIVAL_SITE:-}" ]]; then
+    export PYTHONPATH="${H1_2_ARRIVAL_SITE}${PYTHONPATH:+:$PYTHONPATH}"
+  fi
   (( had_nounset == 0 )) || set -u
+}
+
+launch_session_has_processes() {
+  ps -eo sid=,pgid=,stat= | awk -v pid="${LAUNCH_PID}" '
+    $1 == pid && $2 == pid && $3 !~ /^Z/ { found = 1 }
+    END { exit !found }
+  '
 }
 
 launch_session_is_owned() {
   local launch_info
   [[ -n "${LAUNCH_PID}" && -f "${PID_FILE}" ]] || return 1
   [[ "$(cat "${PID_FILE}" 2>/dev/null || true)" == "${LAUNCH_PID}" ]] || return 1
-  kill -0 "${LAUNCH_PID}" 2>/dev/null || return 1
+  if ! kill -0 "${LAUNCH_PID}" 2>/dev/null; then
+    # A failed launch can exit before its children in the isolated session.
+    launch_session_has_processes
+    return $?
+  fi
   local launch_sid launch_pgid launch_args
   launch_info="$(ps -o sid=,pgid=,args= -p "${LAUNCH_PID}" 2>/dev/null || true)"
   read -r launch_sid launch_pgid launch_args <<< "${launch_info}"
@@ -63,7 +82,7 @@ launch_session_is_owned() {
 wait_for_session_exit() {
   local timeout_sec="$1"
   local deadline=$((SECONDS + timeout_sec))
-  while kill -0 -- "-${LAUNCH_PID}" 2>/dev/null; do
+  while launch_session_has_processes; do
     (( SECONDS >= deadline )) && return 1
     sleep 0.1
   done
@@ -396,7 +415,12 @@ if [[ "${MODE}" == "save_pcd_map" ]]; then
 
   echo "Saving current FAST-LIO2 3D map to prefix: ${PCD_SAVE_PREFIX}"
   echo "The online FAST-LIO2 node must have been started with map_file_path=${PCD_SAVE_PREFIX}.pcd."
-  ros2 service call /map_save std_srvs/srv/Trigger "{}"
+  save_result="$(ros2 service call /map_save std_srvs/srv/Trigger "{}")"
+  printf '%s\n' "${save_result}"
+  if [[ "${save_result}" != *"success=True"* ]]; then
+    echo "FAST-LIO did not confirm saving the 3D map." >&2
+    exit 1
+  fi
   exit 0
 fi
 
@@ -448,7 +472,7 @@ if [[ "${MOTION_BACKEND}" == "policy" && -z "${bridge_info}" ]]; then
     operator_confirmed_exclusive_control:="${POLICY_EXCLUSIVE_CONFIRMED}"
     enable_navigation_commands:=true continuous_policy_navigation:=true max_policy_steps:=0
     enable_remote_velocity:="${ENABLE_REMOTE_VELOCITY}"
-    cmd_vel_topic:=/cmd_vel_final max_linear_speed:=0.20 max_angular_speed:=0.10
+    cmd_vel_topic:=/cmd_vel_final max_linear_speed:=0.20 max_lateral_speed:=0.15 max_angular_speed:=0.25
     network_interface:="${NETWORK_INTERFACE:-eth0}" dds_domain:="${ROS_DOMAIN_ID}")
   setsid ros2 launch h1_2_policy_bridge policy_bridge.launch.py "${BRIDGE_ARGS[@]}" >/tmp/h1_2_policy_bridge.log 2>&1 &
   bridge_pid=$!
@@ -481,7 +505,7 @@ if [[ "${MODE}" == "online" ]]; then
     "memory_points_file:=${MEMORY_POINTS_FILE}"
     "start_at_first_route_point:=$( [[ "${MOTION_BACKEND}" == "policy" ]] && echo false || echo "${START_AT_FIRST_ROUTE_POINT}" )"
     "max_linear_speed:=$( [[ "${MOTION_BACKEND}" == "policy" ]] && echo 0.20 || echo 0.12 )"
-    "max_angular_speed:=$( [[ "${MOTION_BACKEND}" == "policy" ]] && echo 0.10 || echo 0.50 )"
+    "max_angular_speed:=$( [[ "${MOTION_BACKEND}" == "policy" ]] && echo 0.25 || echo 0.50 )"
     "confirm_debug_mode:=${POLICY_DEBUG_CONFIRMED}"
     "confirm_exclusive_control:=${POLICY_EXCLUSIVE_CONFIRMED}"
   )
@@ -511,9 +535,6 @@ if [[ "${MODE}" == "online" ]]; then
   wait "${LAUNCH_PID}"
   LAUNCH_STATUS=$?
   set -e
-  rm -f "${PID_FILE}"
-  LAUNCH_PID=""
-  trap - EXIT INT TERM
   exit "${LAUNCH_STATUS}"
 fi
 
@@ -528,7 +549,7 @@ NAV_LAUNCH_ARGS=(
   "enable_sport_bridge:=true"
   "start_at_first_route_point:=$( [[ "${MOTION_BACKEND}" == "policy" ]] && echo false || echo "${START_AT_FIRST_ROUTE_POINT}" )"
   "max_linear_speed:=$( [[ "${MOTION_BACKEND}" == "policy" ]] && echo 0.20 || echo 0.12 )"
-  "max_angular_speed:=$( [[ "${MOTION_BACKEND}" == "policy" ]] && echo 0.10 || echo 0.50 )"
+  "max_angular_speed:=$( [[ "${MOTION_BACKEND}" == "policy" ]] && echo 0.25 || echo 0.50 )"
   "confirm_debug_mode:=${POLICY_DEBUG_CONFIRMED}"
   "confirm_exclusive_control:=${POLICY_EXCLUSIVE_CONFIRMED}"
   "odom_yaw_offset:=3.141592653589793"
@@ -569,7 +590,4 @@ set +e
 wait "${LAUNCH_PID}"
 LAUNCH_STATUS=$?
 set -e
-rm -f "${PID_FILE}"
-LAUNCH_PID=""
-trap - EXIT INT TERM
 exit "${LAUNCH_STATUS}"

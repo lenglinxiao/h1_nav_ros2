@@ -40,7 +40,7 @@ def test_online_navigation_launch_stores_memory_points_in_configured_frame():
     assert '"odom_topic": LaunchConfiguration("odom_topic")' in source
     assert '"target_frame": LaunchConfiguration("global_frame")' in source
     assert '"route_names": LaunchConfiguration("memory_route")' in source
-    assert '"priority_cmd_topic": "/cmd_vel_voice"' in source
+    assert "priority_cmd_topic" not in source
 
 
 def test_route_runner_accepts_comma_separated_launch_route():
@@ -58,7 +58,8 @@ def test_offline_navigation_starts_loco_ros_shim_for_cmd_vel_nav():
     assert '"raw_cmd_topic": "/cmd_vel"' in launch
     assert '"cmd_topic": "/cmd_vel_final"' in launch
     assert '"cmd_topic": "/cmd_vel_nav"' not in launch
-    assert '"priority_cmd_topic": "/cmd_vel_voice"' in launch
+    assert "priority_cmd_topic" not in launch
+    assert "priority_cmd_topic" not in read(BRINGUP / "h1_2_nav2_slam_navigation.launch.py")
     assert 'DeclareLaunchArgument("min_linear_speed", default_value="0.0")' in launch
     assert "effective_min_linear_speed = PythonExpression" in launch
     assert "endswith('nav2_h1_2_rpp.yaml')" in launch
@@ -68,7 +69,8 @@ def test_offline_navigation_starts_loco_ros_shim_for_cmd_vel_nav():
     assert 'self.declare_parameter("min_linear_speed_max_angular", 0.12)' in smoother
     assert "self.min_linear_speed = max(0.0" in smoother
     assert "abs(sw) <= self.min_linear_speed_max_angular" in smoother
-    assert 'self.declare_parameter("priority_cmd_topic", "/cmd_vel_voice")' in smoother
+    assert 'self.declare_parameter("priority_cmd_topic", "")' in smoother
+    assert "if priority_topic:\n            self.create_subscription(Twist, priority_topic," in smoother
     assert "def priority_twist_callback" in smoother
     assert '"start_ros_shim": "true"' in launch
     assert '"auto_start": LaunchConfiguration("auto_start_loco")' in launch
@@ -125,6 +127,8 @@ def test_offline_navigation_wires_gesture_service_to_loco_bridge():
     assert "client.LowStand()" in daemon
     assert "client.HighStand()" in daemon
     assert 'name == "reach_hand"' in daemon
+    assert 'name == "onnx_armhold"' in daemon
+    assert "onnx_armhold_segments" in daemon
     assert 'name == "retract_hand"' in daemon
     assert "client.SetTaskId(task_id)" in daemon
     assert "gesture_to_h1_2_loco" in cmake

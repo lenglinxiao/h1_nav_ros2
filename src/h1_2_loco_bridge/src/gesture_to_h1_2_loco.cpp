@@ -23,10 +23,6 @@ class GestureToH12Loco : public rclcpp::Node {
     timeout_ = declare_parameter<double>("timeout", 20.0);
     shake_hand_duration_ = declare_parameter<double>("shake_hand_duration", 10.0);
 
-    sock_ = socket(AF_INET, SOCK_DGRAM, 0);
-    if (sock_ < 0) {
-      throw std::runtime_error("failed to create UDP socket");
-    }
     std::memset(&addr_, 0, sizeof(addr_));
     addr_.sin_family = AF_INET;
     addr_.sin_port = htons(static_cast<uint16_t>(udp_port_));
@@ -45,12 +41,6 @@ class GestureToH12Loco : public rclcpp::Node {
                 service_name_.c_str(), udp_host_.c_str(), udp_port_);
   }
 
-  ~GestureToH12Loco() override {
-    if (sock_ >= 0) {
-      close(sock_);
-    }
-  }
-
  private:
   void handle_request(
       const std::shared_ptr<h1_2_nav_msgs::srv::ExecuteGesture::Request>& request,
@@ -63,16 +53,31 @@ class GestureToH12Loco : public rclcpp::Node {
       return;
     }
 
+    // A reply to a timed-out gesture must never complete a later request.
+    const int sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (sock < 0) {
+      response->sdk_ret = -1;
+      response->message = "Could not open a gesture daemon socket.";
+      return;
+    }
+    const double timeout = name.rfind("arm_task:", 0) == 0 ? 78.0 :
+        (name == "grab_pull" ? 24.0 : timeout_);
+    timeval socket_timeout{};
+    socket_timeout.tv_sec = static_cast<int>(timeout);
+    socket_timeout.tv_usec = static_cast<int>((timeout - socket_timeout.tv_sec) * 1000000.0);
     const std::string line = build_command(name);
-    sendto(sock_, line.data(), line.size(), 0, reinterpret_cast<sockaddr*>(&addr_), sizeof(addr_));
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &socket_timeout, sizeof(socket_timeout)) < 0 ||
+        connect(sock, reinterpret_cast<const sockaddr*>(&addr_), sizeof(addr_)) < 0 ||
+        send(sock, line.data(), line.size(), 0) != static_cast<ssize_t>(line.size())) {
+      close(sock);
+      response->sdk_ret = -1;
+      response->message = "Could not send the gesture daemon request.";
+      return;
+    }
 
     char buf[256];
-    timeval socket_timeout{};
-    socket_timeout.tv_sec = static_cast<int>(timeout_);
-    socket_timeout.tv_usec = static_cast<int>((timeout_ - socket_timeout.tv_sec) * 1000000.0);
-    setsockopt(sock_, SOL_SOCKET, SO_RCVTIMEO, &socket_timeout, sizeof(socket_timeout));
-
-    const ssize_t n = recv(sock_, buf, sizeof(buf) - 1, 0);
+    const ssize_t n = recv(sock, buf, sizeof(buf) - 1, 0);
+    close(sock);
     if (n <= 0) {
       response->success = false;
       response->sdk_ret = -1;
@@ -106,7 +111,11 @@ class GestureToH12Loco : public rclcpp::Node {
     std::istringstream in(line);
     std::string status;
     int sdk_ret = -1;
-    in >> status >> sdk_ret;
+    if (!(in >> status >> sdk_ret) || (status != "ok" && status != "error")) {
+      response->sdk_ret = -1;
+      response->message = "Invalid H1-2 gesture daemon response.";
+      return;
+    }
     std::string message;
     std::getline(in, message);
     if (!message.empty() && message.front() == ' ') {
@@ -117,7 +126,6 @@ class GestureToH12Loco : public rclcpp::Node {
     response->message = message.empty() ? line : message;
   }
 
-  int sock_{-1};
   sockaddr_in addr_{};
   rclcpp::Service<h1_2_nav_msgs::srv::ExecuteGesture>::SharedPtr service_;
   std::string udp_host_;

@@ -32,6 +32,7 @@ class MemoryPointManager(Node):
         self.latest_pose = None
         self.points = {}
         self.storage_error = None
+        self.online_map_artifacts = None
 
         self.load_points()
         self.tf_buffer = Buffer()
@@ -157,7 +158,10 @@ class MemoryPointManager(Node):
             return
 
         frame_id = data.get("frame_id")
-        if frame_id and frame_id != self.target_frame:
+        points = data.get("points", {})
+        if (points and frame_id and frame_id != self.target_frame
+                and not (frame_id in self.IDENTITY_FRAME_ALIASES
+                         and self.target_frame in self.IDENTITY_FRAME_ALIASES)):
             self.storage_error = (
                 f"Memory points file frame_id={frame_id} differs from "
                 f"target_frame={self.target_frame}; refusing to mix coordinate frames."
@@ -165,16 +169,18 @@ class MemoryPointManager(Node):
             self.get_logger().error(self.storage_error)
             self.points = {}
             return
-        points = data.get("points", {})
         self.points = points if isinstance(points, dict) else {}
+        self.online_map_artifacts = data.get("online_map_artifacts")
 
     def write_points(self):
         self.points_file.parent.mkdir(parents=True, exist_ok=True)
         data = {
-            "frame_id": self.target_frame,
+            "frame_id": "map" if self.target_frame in self.IDENTITY_FRAME_ALIASES else self.target_frame,
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "points": self.points,
         }
+        if self.online_map_artifacts is not None:
+            data["online_map_artifacts"] = self.online_map_artifacts
         temp_path = self.points_file.with_suffix(self.points_file.suffix + ".tmp")
         temp_path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
         temp_path.replace(self.points_file)

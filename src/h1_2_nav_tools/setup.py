@@ -1,4 +1,5 @@
 from glob import glob
+from os.path import isfile
 from setuptools import find_packages, setup
 
 package_name = "h1_2_nav_tools"
@@ -16,7 +17,26 @@ setup(
         (f"share/{package_name}/behavior_trees", glob("behavior_trees/*.xml")),
         (f"share/{package_name}/rviz", glob("rviz/*.rviz")),
         (f"share/{package_name}/urdf", glob("urdf/*.urdf")),
-        (f"share/{package_name}/assets", glob("assets/*")),
+        (f"share/{package_name}/assets", [path for path in glob("assets/*") if isfile(path)]),
+        (f"share/{package_name}/assets/arm_preview", [
+            "assets/arm_preview/editor.js", "assets/arm_preview/viewer.js", "assets/arm_preview/check-action-path.mjs",
+        ]),
+        (f"share/{package_name}/assets/arm_preview/vendor", [
+            "assets/arm_preview/vendor/three.module.js", "assets/arm_preview/vendor/STLLoader.js",
+            "assets/arm_preview/vendor/OrbitControls.js", "assets/arm_preview/vendor/LICENSE",
+            "assets/arm_preview/vendor/three-mesh-bvh.module.js",
+            "assets/arm_preview/vendor/THREE_MESH_BVH_LICENSE",
+        ]),
+        (f"share/{package_name}/assets/arm_preview/model", ["../h1_2_description/h1_2.urdf"]),
+        (f"share/{package_name}/assets/arm_preview/model/meshes", [
+            f"../h1_2_description/meshes/{name}" for name in (
+                "torso_link.STL", "right_shoulder_pitch_link.STL", "right_shoulder_roll_link.STL",
+                "right_shoulder_yaw_link.STL", "right_elbow_link.STL", "right_wrist_roll_link.STL",
+                "right_wrist_pitch_link.STL", "left_shoulder_pitch_link.STL", "left_shoulder_roll_link.STL",
+                "left_shoulder_yaw_link.STL", "left_elbow_link.STL", "left_wrist_roll_link.STL",
+                "left_wrist_pitch_link.STL", "wrist_yaw_link.STL",
+            )
+        ]),
         (f"share/{package_name}/path", glob("path/*.txt")),
     ],
     install_requires=["setuptools"],
@@ -35,7 +55,6 @@ setup(
             "pointcloud_frame_adapter = h1_2_nav_tools.pointcloud_frame_adapter:main",
             "goal_pose_to_nav2 = h1_2_nav_tools.goal_pose_to_nav2:main",
             "velocity_smoother_ema = h1_2_nav_tools.velocity_smoother_ema:main",
-            "h1_2_voice_action_bridge = h1_2_nav_tools.h1_2_voice_action_bridge:main",
             "costmap_clear_on_initialpose = h1_2_nav_tools.costmap_clear_on_initialpose:main",
             "pointcloud_to_occupancy_grid = h1_2_nav_tools.pointcloud_to_occupancy_grid:main",
             "simple_pointcloud_to_laserscan = h1_2_nav_tools.simple_pointcloud_to_laserscan:main",

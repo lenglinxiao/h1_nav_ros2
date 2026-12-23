@@ -3,14 +3,20 @@
   <Domain id="any">
     <General>
       <Interfaces>
-        <!-- PC4 robot network; verify this interface is active before startup. -->
-        <NetworkInterface name="eth0"/>
+        <!-- Keep the wired robot-network interface as the required baseline. -->
+        <NetworkInterface name="eth0" priority="0"/>
+        <!-- Optional fallback path when PC4 WiFi is present. -->
+        <NetworkInterface name="wlxf8ce21a128bf" priority="10" presence_required="false"/>
       </Interfaces>
       <AllowMulticast>spdp</AllowMulticast>
     </General>
     <Discovery>
       <ParticipantIndex>auto</ParticipantIndex>
       <MaxAutoParticipantIndex>120</MaxAutoParticipantIndex>
+      <!-- AI PC WiFi peer used by the verified isolated-domain fallback test. -->
+      <Peers>
+        <Peer Address="192.168.8.5"/>
+      </Peers>
     </Discovery>
   </Domain>
 </CycloneDDS>

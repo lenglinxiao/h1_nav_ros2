@@ -18,7 +18,7 @@ CONFIG_WORKFLOW_VERSION = 2
 LOCALIZATION_REQUIRED_STABLE_SAMPLES = 5
 LOCALIZATION_MAX_SCORE = 0.15
 LOCALIZATION_STATUS_TIMEOUT_SEC = 10.0
-GESTURE_OPTIONS = ["", "wave_hand", "shake_hand", "grab_pull"]
+GESTURE_OPTIONS = ["", "wave_hand", "shake_hand", "grab_pull", "onnx_armhold"]
 
 
 def configure_ros_environment():
@@ -603,12 +603,14 @@ class H12NavGui(QtWidgets.QMainWindow):
         self.refresh_status_button = self.make_button("Refresh Status")
         self.wave_button = self.make_button("Test Wave")
         self.shake_button = self.make_button("Test Shake")
+        self.onnx_armhold_button = self.make_button("ONNX Arm Hold")
         route_control_row = QtWidgets.QHBoxLayout()
         route_control_row.addWidget(self.start_route_button)
         route_control_row.addWidget(self.stop_route_button)
         gesture_row = QtWidgets.QHBoxLayout()
         gesture_row.addWidget(self.wave_button)
         gesture_row.addWidget(self.shake_button)
+        gesture_row.addWidget(self.onnx_armhold_button)
         control_layout.addLayout(route_control_row)
         control_layout.addWidget(self.refresh_status_button)
         control_layout.addLayout(gesture_row)
@@ -670,6 +672,7 @@ class H12NavGui(QtWidgets.QMainWindow):
         self.refresh_status_button.clicked.connect(self.ros.call_status)
         self.wave_button.clicked.connect(lambda: self.ros.call_gesture("wave_hand"))
         self.shake_button.clicked.connect(lambda: self.ros.call_gesture("shake_hand"))
+        self.onnx_armhold_button.clicked.connect(lambda: self.ros.call_gesture("onnx_armhold"))
     def make_button(self, text, style_class=None):
         button = QtWidgets.QPushButton(text)
         if style_class:

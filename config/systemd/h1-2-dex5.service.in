@@ -1,0 +1,18 @@
+[Unit]
+Description=H1-2 Dex5 hand driver
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=H1_2_DEX5_PACKAGE=@DEX5_PACKAGE@
+Environment=H1_2_NETWORK_INTERFACE=@NETWORK_INTERFACE@
+WorkingDirectory=@DEX5_PACKAGE@/bin
+ExecStart=/bin/bash @WORKSPACE@/scripts/pc4_start_dex5_anemone.sh
+Restart=always
+RestartSec=2
+KillMode=control-group
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

@@ -1,8 +1,10 @@
 """Exercise task persistence and launch guards without importing ROS or starting processes."""
 import ast
 import copy
+import importlib.util
 import json
 import os
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -20,7 +22,13 @@ def module(tmp_path):
     names = {'normalize_memory_route', 'normalize_task_profiles', 'task_execution_snapshot',
              'normalize_ssh_target', 'normalize_voice_workspace', 'WebGuiApp'}
     subset = ast.Module(body=[node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names], type_ignores=[])
-    namespace = dict(Path=Path, json=json, os=os, threading=threading, time=time, HEARTBEAT_TIMEOUT_SEC=2.0, CONFIG_PATH=tmp_path/'config.json', CONFIG_WORKFLOW_VERSION=2)
+    namespace = dict(Path=Path, json=json, os=os, tempfile=tempfile, threading=threading, time=time, HEARTBEAT_TIMEOUT_SEC=2.0, CONFIG_PATH=tmp_path/'config.json', CONFIG_WORKFLOW_VERSION=2)
+    spec = importlib.util.spec_from_file_location("online_map_points", SOURCE.with_name("online_map_points.py"))
+    exports = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(exports)
+    namespace.update({name: getattr(exports, name) for name in (
+        "export_path", "map_artifact_signature", "resolve_map_points", "write_map_points",
+    )})
     exec(compile(subset, str(SOURCE), 'exec'), namespace)
     return SimpleNamespace(**namespace)
 
@@ -83,11 +91,91 @@ def app_without_ros(module, workspace_root=None):
     app.pc4_profile = False
     app.loaded_task = None
     app.processes = Mock()
-    app.processes.status.return_value = {'navigation':{'running':True}}
+    app.processes.status.return_value = {'navigation':{'running':True}, 'arm_teaching':{'running':False}}
     app.ros = Mock()
     app.ros.policy_route_status.return_value = {'success': True, 'state': 'idle'}
     app.logs = Mock()
     return app
+
+
+@pytest.mark.parametrize("order", [("save_map", "save_pcd_map"), ("save_pcd_map", "save_map")])
+def test_web_exports_and_loads_points_for_same_session_map(module, config, tmp_path, order):
+    app = app_without_ros(module, tmp_path)
+    app.processes.nav_process.poll.return_value = None
+    map_yaml, map_image, cloud = [tmp_path / f"survey.{ext}" for ext in ("yaml", "pgm", "pcd")]
+    profile = config["task_profiles"][0]
+    online_file = app._task_points_file(tmp_path, profile)
+    online_file.parent.mkdir(parents=True)
+    points = {"A": {"position": {"x": 0.25}, "orientation": {"w": 1}},
+              "B": {"position": {"x": -0.5}, "orientation": {"w": 1}}}
+    online_file.write_text(json.dumps({"frame_id": "camera_init", "points": {"old": {}}}))
+    app.online_mapping = {"process": app.processes.nav_process, "pcd": cloud,
+                          "saved": {}, "points": {}}
+    app.default_config = lambda: config
+    app.processes.status.return_value = {"navigation": {
+        "running": True, "run_mode": "online", "motion_backend": "unitree",
+    }}
+    app.ros.save_memory_point.side_effect = lambda name, _overwrite: {
+        "success": True, "pose": {"frame_id": "camera_init", **points[name]},
+    }
+    for name in points:
+        assert app.save_task_point(profile["id"], profile["name"], name)["success"]
+    assert json.loads(online_file.read_text())["frame_id"] == "map"
+    original = online_file.read_bytes()
+    config.update(map=str(map_yaml), pcd=str(cloud), map_prefix="survey", pcd_prefix="survey")
+
+    def save_assets(args):
+        paths = (map_yaml, map_image) if args[0] == "mode=save_map" else (cloud,)
+        for path in paths:
+            path.write_text("map data")
+        return True, ""
+
+    app.processes.save_map_snapshot.side_effect = save_assets
+    first = app.save_map_snapshot({**config, "run_mode": order[0]})
+    assert first["success"] and "后将生成" in first["message"]
+    assert app.navigation_points_file(dict(config), profile) == online_file
+    second = app.save_map_snapshot({**config, "run_mode": order[1]})
+    assert second["success"] and "已为" in second["message"]
+    offline = app.navigation_points_file(config, profile)
+    assert offline != online_file
+    assert json.loads(offline.read_text())["frame_id"] == "map"
+    assert json.loads(offline.read_text())["points"] == points
+    assert online_file.read_bytes() == original
+    assert f"memory_points_file={offline}" in app.navigation_args(dict(config))
+    assert "gesture_route=B:wave_hand" in app.navigation_args(dict(config))
+    assert app.navigation_points_file({**config, "run_mode": "online"}, profile) == online_file
+    cloud.write_text("different map")
+    assert app.navigation_points_file(dict(config), profile) == online_file
+
+
+def test_map_pair_cannot_reuse_previous_session_or_failed_save(module, config, tmp_path):
+    app = app_without_ros(module, tmp_path)
+    map_yaml, map_image, cloud = [tmp_path / f"survey.{ext}" for ext in ("yaml", "pgm", "pcd")]
+    config.update(map=str(map_yaml), pcd=str(cloud), map_prefix="survey", pcd_prefix="survey")
+    process = app.processes.nav_process
+    process.poll.return_value = None
+    app.online_mapping = {"process": process, "pcd": cloud, "saved": {}, "points": {}}
+
+    def save_assets(args):
+        if args[0] == "mode=save_map":
+            map_yaml.write_text("yaml")
+            map_image.write_text("pgm")
+        else:
+            cloud.write_text("pcd")
+        return True, ""
+
+    app.processes.save_map_snapshot.side_effect = save_assets
+    assert app.save_map_snapshot({**config, "run_mode": "save_map"})["success"]
+    app.processes.save_map_snapshot.side_effect = None
+    app.processes.save_map_snapshot.return_value = False, "failed"
+    assert not app.save_map_snapshot({**config, "run_mode": "save_pcd_map"})["success"]
+    app.processes.nav_process = Mock()
+    app.processes.nav_process.poll.return_value = None
+    app.online_mapping = {"process": app.processes.nav_process, "pcd": cloud, "saved": {}, "points": {}}
+    app.processes.save_map_snapshot.side_effect = save_assets
+    result = app.save_map_snapshot({**config, "run_mode": "save_pcd_map"})
+    assert result["success"] and "保存本次建图的2D" in result["message"]
+    assert not (tmp_path / "maps/tasks/.offline").exists()
 
 
 def policy_confirmations():

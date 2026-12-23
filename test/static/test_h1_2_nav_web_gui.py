@@ -158,9 +158,9 @@ def test_h1_2_nav_web_gui_manages_navigation_and_rviz_processes():
     assert 'function closeNativeRviz()' in source
     assert "subprocess.Popen" in source
     assert "voice_process" in source
-    assert "voice_bridge_process" in source
+    assert "voice_bridge_process" not in source
     assert '"h1_2_voice_control", "h1_2_voice_control.launch.py"' in source
-    assert "h1_2_voice_action_bridge.launch.py" in source
+    assert "h1_2_voice_action_bridge.launch.py" not in source
     assert "voice_remote_host" in source
     assert "Voice SSH" in source
     assert "ssh" in source
@@ -194,9 +194,24 @@ def test_h1_2_nav_web_gui_uses_ros_services():
     assert "start_teaching_path_recording" in source
     assert "stop_and_save_teaching_path" in source
     assert "/h1_2_loco/execute_gesture" in source
+    assert '"onnx_armhold"' in source
+    assert "ONNX 举手" in source
     assert "function formatGestureResult(name, result)" in source
     assert 'Object.prototype.hasOwnProperty.call(result, "sdk_ret")' in source
     assert "sdk_ret=${result.sdk_ret}" in source
+
+
+def test_grab_pull_uses_sdk_gesture_service_and_waits_for_arm_return():
+    source = WEB_GUI.read_text(encoding="utf-8")
+    bridge = source.split("def execute_gesture(self, name):", 1)[1].split("def configure_camera", 1)[0]
+    assert '"grab_pull"' in bridge.split("unsupported gesture", 1)[0]
+    assert '"grab_pull": 26.0' in bridge
+    api = source.split('elif parsed.path == "/api/gesture":', 1)[1].split("elif parsed.path", 1)[0]
+    assert 'gesture_name in ("grab_pull", "onnx_armhold")' in api
+    assert 'get("policy_bridge", {}).get("running")' in api
+    assert "gesture('grab_pull', this)" in source
+    route = source.split('if (point.name !== "START" && $("motion_backend").value === "unitree")', 1)[1]
+    assert 'options.push(["grab_pull"' in route.split("}", 1)[0]
 
 
 def test_h1_2_nav_web_gui_exposes_expected_api_routes():
@@ -488,13 +503,14 @@ def test_h1_2_nav_web_gui_uses_online_camera_init_pose_readiness_and_frame_guard
     source = WEB_GUI.read_text(encoding="utf-8")
     policy_client = POLICY_WEB_CLIENT.read_text(encoding="utf-8")
 
-    assert 'def localization_status(self, online_camera_init=False)' in source
+    assert 'def localization_status(self, online_camera_init=False, *, include_pose=False)' in source
     assert 'lookup_transform(\n                    "camera_init", "body"' in source
     assert 'online_camera_init = navigation.get("running") and navigation.get("run_mode") == "online"' in source
     assert 'online_camera_init=online_camera_init' in source
     assert 'expected_frame = "camera_init" if online_camera_init else "map"' in source
     assert 'point_frame != expected_frame' in source
-    assert 'if data.get("points") and existing_frame != pose_frame:' in source
+    assert 'data["frame_id"] = "map" if pose_frame in {"map", "camera_init"} else pose_frame' in source
+    assert '{existing_frame, pose_frame} <= {"map", "camera_init"}' in source
     assert '"run_mode": self.run_mode' in source
     assert '"policy_status": "/h1_2_policy_node/status"' in policy_client
     assert '"route_start"' in policy_client
@@ -556,7 +572,8 @@ def test_run_script_still_exposes_online_and_offline_modes():
     assert 'model_path:="${POLICY_MODEL_PATH}"' in script
     assert 'Policy model is not readable:' in script
     assert "cmd_vel_topic:=/cmd_vel_final" in script
-    assert "cmd_vel_topic:=/cmd_vel_final max_linear_speed:=0.20 max_angular_speed:=0.10" in script
+    assert "cmd_vel_topic:=/cmd_vel_final max_linear_speed:=0.20 max_lateral_speed:=0.15 max_angular_speed:=0.25" in script
+    assert script.count('"max_angular_speed:=$( [[ "${MOTION_BACKEND}" == "policy" ]] && echo 0.25 || echo 0.50 )"') == 2
     assert script.count('"max_linear_speed:=$( [[ "${MOTION_BACKEND}" == "policy" ]] && echo 0.20 || echo 0.12 )"') == 2
     assert "stop_policy_bridge=true" in script
     assert "params_file=*" in script

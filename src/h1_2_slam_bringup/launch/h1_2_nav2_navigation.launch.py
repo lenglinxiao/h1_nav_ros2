@@ -348,7 +348,8 @@ def generate_launch_description():
                     "use_sim_time": LaunchConfiguration("use_sim_time"),
                     "params_file": LaunchConfiguration("params_file"),
                     "autostart": LaunchConfiguration("autostart"),
-                    "use_composition": LaunchConfiguration("use_composition"),
+                    # Humble Nav2 evaluates this value in a Python expression.
+                    "use_composition": "False",
                     "map_subscribe_transient_local": "true",
                 }.items(),
             ),
@@ -495,7 +496,6 @@ def generate_launch_description():
                 parameters=[
                     {
                         "raw_cmd_topic": "/cmd_vel",
-                        "priority_cmd_topic": "/cmd_vel_voice",
                         "cmd_topic": "/cmd_vel_final",
                         "cmd_rate": 20.0,
                         "alpha_v": 1.0,

@@ -1,3 +1,106 @@
+2026-12-22 上位机 USB 音响硬件音量已是最大。语音合成音量改为 80，PulseAudio 该设备软件音量 130%。已按该音量遍历播放热词 15 条，均 completed，听感待确认。见 docs/h1_2-voice/plan.md。
+
+2026-12-22 h1_2_voice_control 已改为 M260C AIUI C++ 节点，旧语音动作桥与数字反馈已移除，默认关闭收音。上位机离线测试通过，待账号与 PC4 实机验收。见 docs/h1_2-voice/plan.md。
+
+2026-12-22 19:02 热词由上位机已配置讯飞合成，再在 PC4 机器人音箱播放。PC4 尚无新语音节点和账号。听感待确认。见 docs/pc4-m260c-audio.md。
+
+2026-12-22 M260C 上位机能发声，PC4 直放无声原因待查。用户倾向在线女声，M07 烧录流程不适用于当前 M2 设备，未刷写。见 docs/pc4-m260c-audio.md。
+
+2026-12-22 21:44 巡航第一次到 B 已完成挥手开门；第二次到 B 在动作预检前因站稳等待超时失败，`sdk_ret=-7`。当时腿速未留存。见 docs/wave-door-arrival/plan.md。
+
+2026-12-22 21:41 PC4 已安装 Dex5 udev 规则并启动 `h1-2-dex5.service`。`dex5_anemone -i eth0 --urdf` 在跑，左手通道 `(0, 1, 1)`，状态有样本。重启后自启未再验。见 docs/dex5-autostart/plan.md。
+
+2026-12-22 21:36 灵巧手驱动自启仍未部署。21:34 巡航再次在 B 点失败，左手通道仍是 `(0, 0, 0)`。PC4 21:29 开机后无 udev 规则、无 `h1-2-dex5.service`、无 `dex5_anemone`。见 docs/dex5-autostart/plan.md。
+
+2026-12-22 20:22 灵巧手驱动自启方案：udev 只把 `27db:1010/1011` 交给 `unitree`，独立用户服务 `h1-2-dex5.service` 等待双手可写后执行 `dex5_anemone -i eth0 --urdf`。本地检查通过，文件已到 PC4；udev 安装仍需 sudo。见 docs/dex5-autostart/plan.md。
+
+2026-12-22 20:02 灵巧手驱动未开，是因为 `dex5_anemone` 需单独手动启动，不随 Web 或导航拉起。PC4 18:32 重启后未再启动；USB 节点恢复为 root，`unitree` 无法打开。见 docs/wave-door-arrival/plan.md。
+
+2026-12-22 19:55 巡航到 B 后「挥手开门（灵巧手）」预检失败：左手 Dex5 通道须为 `(0, 1, 1)`，当时为 `(0, 0, 0)`。PC4 无 `dex5_anemone`，双手 USB 在但节点属主仍是 root。路线 blocked，未发手臂或手指命令。见 docs/wave-door-arrival/plan.md。
+
+2026-12-22 19:51 无法开始巡航，是因为导航加载后改了 B 点动作，页面要求重新启动导航载入当前编排。见 docs/wave-door-arrival/plan.md。
+
+2026-12-22 PC4 巡航 arm_task 支持左臂与左灵巧手，左臂任务预检追加回到到点实测姿态的末点。新旧动作列表和预检通过，真机巡航待验证。见 docs/wave-door-arrival/plan.md。
+
+2026-12-22 Web 左手握拳用 Dex5-1 LUT 约束末节角并保留驱动增益。预设随 PC4 控制程序更新，现有任务自动生效。见 docs/web-dex5/plan.md。
+
+2026-12-22 Web 启用点动会替换只读进程，需将已确认的 side 通过 --teach-side 传入输出进程，前端继续校验反馈侧别。Web 与控制程序已配套部署至 PC4 的 releases/web-dex5-20261222-1021。见 docs/web-dex5/plan.md。
+
+2026-12-21 Web 动作任务可切换左臂或右臂示教，每点可分别选择左右手不控制、张开、握拳、松开。旧任务按右臂且不控制手指读取。巡航拒绝左臂或带手型任务。PC4 已部署 `releases/web-dex5-20261221`，只验证了页面和离线保存。见 docs/web-dex5/plan.md。
+
+2026-12-21 原厂 arm_sdk 有读者、腿静止和权重升到 1 均不能证明实际接管。左臂试验七轴近乎不动，事后只读 FSM=0。见 docs/dex5-reach-close/plan.md。
+
+2026-12-21 Dex5 仅左手配置也曾报告 Right Hand Device 写入超时。需核对 VID/PID、节点权限和内核枚举，不能仅按日志手名定位。见 docs/dex5-reach-close/plan.md。
+
+2026-12-21 PC4 外接 AIC8800 与板载 AX211 分开核查。已为 a69c:5721 部署介质解锁规避配置，未重启，待验收。见 docs/pc4-migration.md。
+
+2026-12-21 PC4 已解除 iwlwifi 持久黑名单，wlo1 恢复扫描。下次开机复核驱动自动加载，无线连接需单独确认。见 docs/pc4-migration.md。
+
+2026-12-21 左手低位竖掌按肩至腕的竖直投影对齐开门高度。左右臂关节角和掌心朝向不同，取录制腕高作参考。见 docs/dex5-reach-close/plan.md。
+
+2026-12-19 左手停止手势独立入口为 `grab_pull_demo --left-stop`。第一次真机目标肘关节为负值，手臂弯曲。直臂停止要求肘关节约 1.35 rad 以上，到位后门禁拒绝弯曲姿态。真机直臂尚未验证。见 docs/dex5-reach-close/plan.md。
+
+2026-12-19 纯臂演示使用 play_route_task，禁用手部发布器且三段均为 HandShape::None。PC4 记录显示先主动回到起姿目标再降权，右手命令 0 帧。此结果只验证臂部往返。见 docs/dex5-reach-close/plan.md。
+
+2026-12-19 整手 100 Hz 不能证明单指在线。右中指 4–7 关节反馈冻结，原始电机状态 3–5 异常，驱动重启未恢复。水平姿态已现场确认。见 docs/dex5-reach-close/plan.md。
+
+2026-12-19 PC4 已切入 releases/dex5-reach-20261219-1823。首次空手测试在第 2 段张开时索引 6、7、17 超限。权重交还后回到起姿附近，不计为主动收臂成功。见 docs/dex5-reach-close/plan.md。
+
+2026-12-19 grab_pull 在 Unitree 后端复用站稳和手臂任务播放。前伸后按右手实测角张开和握合，握合回动作前右臂角再降权。模型前伸姿态与手指目标待实机确认。见 docs/dex5-reach-close/plan.md。
+
+2026-12-19 右手开合最小 demo 在 `scripts/dex5_hand_demo.py`。默认只读 `/dex5/right/state`，显式 `--open` 或 `--close` 才插值发布。离线检查通过，真机开合未做。见 `docs/dex5-hand-open-close/plan.md`。
+
+2026-12-19 16:40 PC4 手部 USB 节点改属主后，`dex5_anemone` 能读到左右手状态。右手短摆动的关节反馈有往复变化，停止后回到起始附近。服务保持运行。USB 重新枚举后属主会恢复默认。见 `tasks/20261120-dex5-finger-control.md`。
+
+2026-12-19 16:39 PC4 上 `dex5_anemone` 能检测到两只手，但 `/dev/bus/usb` 节点是 `root:root` 且组不可写，`unitree` 打开失败。控制前需要让运行该服务的用户获得 USB 写权限。见 `tasks/20261120-dex5-finger-control.md`。
+
+2026-12-19 16:33 双手 USB 已接到 PC4：`27db:1010` 与 `27db:1011`。当时没有进程读取，DDS 手部状态仍是 0 条。出厂路径若改到 PC4，需要由读取这两只 USB 手的服务发布状态后，才能做控制。见 `tasks/20261120-dex5-finger-control.md`。
+
+2026-12-19 灵巧手控制前先只读确认 `HandState` 有样本。当天 PC4 能发现 Dex5 端点，但官方 Sensor Print 约 10 秒仍是 0 条，因此没有下发手部命令。见 `tasks/20261120-dex5-finger-control.md`。
+
+2026-12-15 上位机 RViz 按到 PC4 的直连路由和接口链路优先选有线，Wi-Fi 兜底。PC4 的 CycloneDDS 保留必需的 `eth0`，将 USB 无线接口设为可选，运控 SDK 接口固定为 `eth0`。自动切换只重开上位机 RViz。无线桌面启动及隔离 DDS 互通已验证，实际地图和拔插验收待下次正常启动。见[计划](docs/h1_2-rviz-network/plan.md)。
+
+2026-12-08 交互式代码导读使用全局 `$interactive-code-walkthrough`。流程节点绑定当前源码的真实行号，示例为在线点位与地图签名校验。生成的 HTML 可用浏览器离线打开。见[计划](docs/interactive-code-walkthrough/plan.md)。
+
+2026-12-08 8765 实际跑的是 `arm-tasks-arrival-20261127`。那份网页保存点位时把 `frame_id` 写成当前位姿的坐标系，在线录点就会把 `map` 改回 `camera_init`，离线巡航再被旧的严格比较拒绝。已在该发布副本按本地规则处理：`map` 与 `camera_init` 视为同一套坐标，保存时标签写 `map`。`数字钥匙.json` 只改了标签。见 `docs/h1_2-online-point-recording/plan.md`。
+
+2026-12-08 举手时无法巡航：抬臂期间速度被 `gesture in progress` 丢掉，1 秒看门狗再 `StopMove`。已改为举手的 `StopMove` 之后继续接受速度，下一次非零速度重新 `Start()`。PC4 守护进程哈希 `28be4c8da5d47882d072c6d446d34a7dff86bb9151e5e50abafee0c8e0755527`，下一次启动导航才加载。未做举手或巡航。见 [计划](docs/h1_2-onnx-armhold-pose/plan.md)。
+
+2026-12-07 ONNX 举手可用 `arm_sdk` 手势 `onnx_armhold` 复现零动作默认角：右臂 `-0.20, -0.23, 0.90, -0.55, 0, 0, 0`，左臂 `0.28, 0, 0, 0.52, 0, 0, 0`。抬到位后保持到放下。不能和 ONNX 的 `rt/lowcmd` 同时发。见 [计划](docs/h1_2-onnx-armhold-pose/plan.md)。
+
+2026-12-07 音响装拆对比使用 `/livox/lidar` 原始点云，剔除经驱动外参平移的雷达原点占位点后统计回波，并用 `/slam_odom` 复核两次姿态。拆除后每帧有效点增加 22.67%，约 94.5% 的增量来自 3 m 内。见 [点云密度对比](docs/h1_2-lidar-speaker-density.md)。
+
+2026-11-30 21:55 离线重定位：全局代价地图报 `map` 不存在。`global_relocalization_node` 只有在收到 `/initialpose` 且已经有 `/slam_odom` 时才发布 `map -> camera_init`。这次 START 只在 21:55:21.5–23.5 发了 5 次，里程计没有赶上；FAST-LIO 建立局部地图的那一帧直接返回，不发里程计。发满后不再重试。见 `docs/h1_2-offline-relocalization.md`。
+
+2026-11-30 ONNX 遥控速度：左杆左右取反为横向速度，上限 0.15 m/s；Policy 启动角速度上限 0.25 rad/s，以便越过 0.1 迈步门槛。桥接不再把横向分量清零。模型、踝增益和迈步门槛未改。直行跑偏仍来自站立腿部角度和侧倾，没有用偏置抵消。PC4 已编译该版本，正在运行的 20:56 进程仍是旧限幅。见 `docs/h1_2-policy-remote-arbitration/plan.md`。
+
+2026-11-30 任务点位 JSON 一律写 `frame_id=map`。在线 `camera_init` 记录的数值就是离线地图坐标，保存时不再写成 `camera_init`；已有的 `camera_init` 文件与 `map` 按同一套坐标读取。8765 未切换。PC4 `open door.json` 的标签已改为 `map`，坐标未改。见 `docs/h1_2-online-point-recording/plan.md`。
+
+2026-11-30 到点手臂动作的 0.1 rad/s 腿速只保留为播放前的站稳确认：连续静止 0.5 秒且没有新速度请求才升权重。确认后的接管、轨迹、终点等待和交还不再因有限腿速中止；反馈失效、跟踪超差和写入失败仍交还。PC4 8765 已切到 `releases/arm-task-after-settle-20261130`，板端 CTest 3/3，切换前后无活动控制、可见 writer=0。未发动作，真机播放待复测。见 `docs/h1_2-arm-action-tasks/plan.md`。
+
+2026-11-28 PC4 Livox 启动失败因 `~/.bashrc` 中 CycloneDDS 文件名误写为 `.xm`；已修正为 `.xml` 并校验配置，实际启动尚未验证。已打开终端需更新环境变量；详情见 `docs/pc4-migration.md`。
+
+2026-11-26 手臂任务不再用实测角和指令角的差值决定能否播放或是否到位。关节限位、状态过期和 60 秒上限保留。8786 已换上该版本，尚未实机播放。见 `docs/h1_2-arm-action-tasks/plan.md`。
+
+2026-11-26 手臂动作的离线 3D 预览已进入现有 Web 源码。用本地 URDF/八个 STL 显示躯干与右臂，按 URDF 限位及非直接相邻连杆网格拦截编辑；右腕 yaw 无 collision 时用 visual 补充。检查是离散网格表面相交，不能验证全身轨迹及真机安全。点位关闭即清空，本机非 symlink build 与 Chrome 验收通过。见 `docs/h1_2-arm-action-preview/plan.md`。
+
+2026-11-23 手臂示教新增具名动作录制，本地完成：按名称新建工作区`config/taught_actions/<name>.yaml`；启用示教后每步记录新鲜LowState实测7轴角、标签、时长、手型并立即原子保存，支持撤销/完成，不覆盖同名文件，也不自动播放。本地build、语法及隔离方法测试通过。PC4具名录制页现已恢复于独立8775：本地与PC4 nav_tools构建通过，API smoke test create/未启用记录拒绝通过，测试文件已删除；Nav/Policy/teach停止、writer=0，8765仍HTTP200。因PC4系统Python二进制dpkg校验失败且崩溃，临时以同版本校验Python存于/tmp启动页面；没有替换系统Python，重启/清理可能丢失该临时解释器。无机器人动作。详见docs/h1_2-arm-teaching-tool/plan.md与tasks/20261121-arm-teaching-tool.md。
+2026-11-23 arm-teach Web退出崩溃实际根因：8775 Web进程带ROS Humble LD_LIBRARY_PATH，Unitree SDK子进程由此混载SDK `libddscxx.so.0`与ROS `libddsc.so.0`（PC4 ldd确认），造成free(): invalid next size / exit -6。`ProcessManager._start`现支持从子进程环境移除LD_LIBRARY_PATH；只读与输出示教子进程都清除此变量，由Unitree二进制RUNPATH加载匹配库。显式DDS关闭顺序作为生命周期修复保留，但单独不能消除崩溃。PC4重建nav_tools、只重启8775，真实Web API start→select→save→show→quit exit0，writer=0；Nav/Policy停止，8775/8765 HTTP200。无输出启用、无关节命令；arm_sdk输出仍未验证。详见docs/h1_2-arm-teaching-tool/plan.md及tasks/20261121-arm-teaching-tool.md。
+2026-11-23 arm-teach只读退出崩溃修复：用户点击启用后，Web要求旧只读进程quit；日志显示最终状态打印完后`free(): invalid next size (fast)`、exit -6，故服务拒绝输出。已确认生命周期问题：DDS subscriber/listener callback可在默认析构时访问已销毁的mutex/LowState；成员逆序销毁造成回调对象先消亡。新增显式`ArmGesturePlayer::shutdown()`，先阻止回调并关闭DDS endpoints，在Teach return前调用。PC4构建和CTest2/2通过，只读teach正常quit连续3次exit0；仅重启8775预览，8775/8765均HTTP200，API为nav/policy/teaching=false、writer=0。无arm publisher、无关节命令。仅只读退出路径验证，arm_sdk输出仍未复测。详见`docs/h1_2-arm-teaching-tool/plan.md`及`tasks/20261121-arm-teaching-tool.md`。
+2026-11-23 PC4 实时 arm-teach Web 页面部署：为保留旧 GUI `8765/8766`，新建用户 transient service `h1-2-arm-teach-web-preview.service` 于 `8775/8776`。PC4 本地重建 `h1_2_loco_bridge` 与 `h1_2_nav_tools` 成功，loco CTest2/2；页面HTTP200、浏览器 heartbeat ready。只读 `/api/status` 为导航/Policy/arm-teaching均false，`/arm_sdk` writer=0。没有启动示教或发动作。服务是实时 ROS 连接页面，不是 UI-only；`enable` 仍要求现场确认并服务端复查 writer。详见 `docs/h1_2-arm-teaching-tool/plan.md`、`tasks/20261121-arm-teaching-tool.md`。
+
+2026-11-22 手臂示教 Web 流程：既有 `grab_pull_demo --teach` 通过 H1-2 Web GUI 管理独立进程，可启动只读、查看目标和 LowState 实测关节、显式确认后启用 arm_sdk、按关节0.05rad单步点动、选 chest/ready/pull_back、保存到单独 `/tmp/h1_2_taught_arm_poses_<ns>.yaml`，正常 stop/heartbeat timeout 发送 quit 做权重交还。Web启动/启用服务端检查 Nav2、Policy 停止与 `/arm_sdk` 可见 writer=0；这是DDS图发现，不证明看不到的writer或支撑状态。两包本地构建成功、loco CTest2/2、Python/嵌入JS语法过；Python后端集成测试因本镜像无 `rclpy` 未执行。未部署或现场控制。详见 `docs/h1_2-arm-teaching-tool/plan.md`、`tasks/20261121-arm-teaching-tool.md`。
+
+2026-11-21 本地 arm teaching tool：`grab_pull_demo --teach` 启动只读、显式输入 `enable` 才持续发布 `rt/arm_sdk`；七个右臂关节按0.05rad步进并由现有 max_joint_velocity 轨迹限制，每20ms持续输出；`select/show/save` 记录目标关节指令到独立 YAML 片段，拒绝已有目标文件；不初始化Dex5 publisher；`quit`/SIGINT权重渐退并保持末目标，不自动收臂。构建成功，包内2/2 CTest通过；`--help`/`--no-play`通过。未部署或操作机器人，现场跟踪和手动交还仍待验证。见 `docs/h1_2-arm-teaching-tool/plan.md`、`tasks/20261121-arm-teaching-tool.md`。
+
+2026-11-21 自定义 `grab_pull` 手臂行程复核：胸前、前伸、后拉三姿势目标完全相同，故只有初始姿势向胸前的变化；播放器正常 handback 固定末端姿势并仅把 arm_sdk weight 从1降到0；UDP daemon 预创建的 return_seg 未设置目标且未追加到动作序列。因此没有实际 reach/pull-back/retract 轨迹。上次动作没采集前后 LowState，实体位移未量化。修复前需示教不同的前伸目标，并显式生成返回初始姿势的轨迹。详见 `docs/grab_pull_dex5_integration.md`、`tasks/20261120-dex5-finger-control.md`。
+
+2026-11-20 用户自定义 `grab_pull` 单次现场执行：PC4 安装的 `grab_pull_demo` 使用 `eth0` 和部署配置运行，收到 LowState，报告轨迹 success、10.3804s、exit0；执行后 `/arm_sdk` publisher 回到0，原厂订阅端还在，无进程残留。未记录 LowState 前后关节角，不能据此确认实际位移。现有 `ready`、`pull_back` 均与 `chest` 相同，行程没有额外前伸。详见任务 `tasks/20261120-dex5-finger-control.md`。
+
+2026-11-20 PC4 Dex5 只读核查：H1 DDS 图可见 `/dex5/right/cmd`（HandCmd，0 publisher/2 subscriptions）及 `/dex5/right/state`（HandState，2 publishers），但没有 `dex5_anemone`/`h1_2_loco_udp_daemon` 进程；topic echo 未获取到状态样本。PC4 `install/h1_2_loco_bridge` 有 symlink 指向开发机 `/home/llx/.../build`，导致 setup 缺失且 `ros2 pkg executables` 找不到包。重建应在 PC4 本地执行；未发送手部命令。详见 `docs/grab_pull_dex5_integration.md` 和 `tasks/20261120-dex5-finger-control.md`。
+
+2026-11-20 Dex5 手指控制核查：ONNX Policy bridge 只输出 SDK 0–26 本体关节，没有 Dex5 `HandCmd_` 输出；只有独立 `h1_2_loco_bridge` `grab_pull` 手势路径带手型控制。该路径静态上在握拳段发20关节命令，但 `rt/dex5/right/cmd` reader匹配和 `rt/dex5/right/state` 反馈未验证；轨迹播放成功不等于手指执行成功。当前源码 finger gain (`kp=10,kd=0.5`) 与旧报告 (`0.1,0.001`) 不同，不要盲目继续加大。ROS topic echo 不能单独证明 Unitree DDS endpoint 已匹配。详见 `docs/grab_pull_dex5_integration.md` 和 `tasks/20261120-dex5-finger-control.md`。
+
 2026-11-17 Policy 训练保护已锁存：只读 status 为 `Passive`、`trained_guard_tripped=true`、`authorized=true`、publisher存在、`trained_guard_native_damping=true`、`navigation_ready=false`、`policy_cmd=0`。原因是 SDK index 2 `left_hip_roll_joint` 速度读数3.9108 rad/s超过2.5限值；event elapsed 522.57s，非warmup。Web拒绝FixStand是guard门禁，不是服务不可用；网页状态API未显示触发字段。`revoke_output`会关闭LowCmd publisher，重新授权会清锁存，勿为解除页面卡住而执行。未撤权/重授权或发控制；摔倒审查前保持支撑并停止测试。详见 `docs/h1_2-policy-troubleshooting.md`。
 
 2026-11-17 在线目标与遥控器：日志16:10:05开始目标、16:10:15 `Failed to make progress`，吻合在线 DWB `required_movement_radius=0.3m`/`movement_time_allowance=10s`；自定义 BT 清局部地图后重试同一 action。RViz 连发目标代码异步 cancel 旧 action 后立即发新 action，存在替换竞态，但尚无第二目标的 cancel/accept 时间线来证明延迟来自这里。Policy ArmHold 是桥内 ONNX 状态，未订阅 `rt/wirelesscontroller`；授权时持续发 LowCmd，不能用实体手柄与其并行控制。未执行查询/控制或改码；摔倒复盘前不做切换/动作测试。详见 `docs/h1_2-policy-troubleshooting.md` 与 `tasks/20261107-onnx-navigation-development.md`。
@@ -251,3 +354,14 @@ Updated the local web flow to reuse one protected runner/Policy session for mult
 2026-11-18 Policy 与遥控器速度共存已部署到 PC4 主工作区 `/home/unitree/h1_nav2_ros2_ws`。部署前确认 `h1-2-web.service` cgroup 只有 GUI，没有 Policy/Nav2/route runner；先备份源码到 `backup_remote_velocity_coexist_20261118/source-before.tar.gz`（SHA256 `b613ffe51053ef78e7814e753d12e046a78c8066dad463c815192cfe5db15a8c`）。PC4 两包构建成功，bridge CTest（排除node_integration）7/7通过；Web service重启后HTTP8765=200，UI共存选项可见、配置 API 默认开启。Policy安装二进制 SHA256 `c5355598cfc88a7c9a5ae5956995d934285953ec35da1778439c6f9efc729cfd`。仅部署软件，未启动bridge/Nav2或发动作；实机摇杆方向/FSM交接和摔倒后物理安全仍未验证。见 `docs/h1_2-policy-remote-arbitration/plan.md`。
 
 2026-11-18 12:22 PC4 Web 只读快照：ArmHold 服务调用记录 success，但当前 `Passive/authorized=true/publisher=true/state_valid=true/navigation_ready=false`，bridge仍运行、Nav2未启动。形态与前一日训练 guard 退回 Passive 相符，但本次 guard 字段和 ROS 日志未取得，原因未确认。SSH 后续超时，本机有线 `enp43s0` 为 NO-CARRIER、路由误走 Wi-Fi。未发送控制/撤权/重授权；恢复有线后先取原始 status 与日志。详见 `docs/h1_2-policy-troubleshooting.md` 和任务文件。
+2026-11-23 arm-teach启用崩溃修复并部署到PC4 8775：Web `enable` 后旧只读DDS进程动态创建`/arm_sdk` publisher，用户日志紧接着报 `free(): invalid pointer` 或CycloneDDS/IOX assertion并以-6退出；动态创建是触发路径判断，底层原生库根因未确认。现在Web先退出只读进程，等待退出并重新查ROS graph writer，再以全新DDS进程初始化publisher，等待3秒后输出。本地两包构建、loco CTest2/2及Python/JS语法检查通过。PC4两包构建及loco CTest2/2通过；仅重启8775服务，8775与8765均HTTP200，API显示arm-teach/nav/policy均停止且writer=0。没有重试输出或发关节命令。见`docs/h1_2-arm-teaching-tool/plan.md`及`tasks/20261121-arm-teaching-tool.md`。
+2026-11-26 手臂动作 Web 入口为「手臂动作 → 新建任务」。旧 Web 实测 YAML 流程与新离线点位不互通，已移除前端入口，保留 API、终端工具和历史数据。只有已有运行会话时才显示交还控制。验证见 `docs/h1_2-arm-action-preview/plan.md`。
+2026-11-26 PC4 独立部署离线手臂动作预览至 8775。使用隔离发布目录、UI-only 和拒绝所有 POST 的启动器，浏览器经有线验收；8765 主服务已在部署前启动失败，本次未更动。见 `docs/h1_2-arm-action-preview/plan.md`。
+2026-11-26 手臂动作任务使用独立 JSON、稳定 ID 和 revision 做持久化，旧 taught_actions 文件不参与。浏览器预览播放与任务数据和实机控制分离。保存、重开、预览播放本机验收通过；动作调用和实机播放待实施。见 `docs/h1_2-arm-action-tasks/plan.md`。
+2026-11-26 真机动作任务执行复用当前 arm_sdk 示教进程，服务端验证已保存版本、当前目标与实测、URDF 局部路径，控制端逐段到位后交还。需区分命令接受和实测完成，真机开关默认关闭；本机和模拟验收通过，PC4 未部署。见 `docs/h1_2-arm-action-tasks/plan.md`。
+2026-11-26 手臂动作新版本在 PC4 用独立 8786 UI-only 部署，两包和私有 Node 同发布目录。8775 当时有已启用的手臂会话，部署期间保留其服务与进程；需要确认交还后再安排真机执行。见 `docs/h1_2-arm-action-tasks/plan.md`。
+2026-11-26 PC4 临时手臂 Web 服务随重启退出。发布目录保留，复核无臂控与其他运动进程后启动 8786 真机测试 Web；开启网页执行入口与实际接管是不同状态。只读确认入口就绪，未下发动作。见 `docs/h1_2-arm-action-tasks/plan.md`。
+
+## 2026-11-27 保存动作进入 Unitree 巡航
+
+Web 的到点动作按稳定任务 ID 引用保存的右臂轨迹，沿用 `/h1_2_loco/execute_gesture` 与原 Unitree arm_sdk 进程。执行时读取保存快照，完成降权才报告成功。失败和终态未知时路线留在当前点。功能默认关闭，当前已本地接入及模拟验证，未部署或实机验证。接口和适用范围见 [动作任务计划](docs/h1_2-arm-action-tasks/plan.md)。

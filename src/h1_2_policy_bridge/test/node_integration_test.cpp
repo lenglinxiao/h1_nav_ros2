@@ -1,6 +1,7 @@
 #include "h1_2_policy_bridge/node.hpp"
 #include "check.hpp"
 #include <chrono>
+#include <cstring>
 #include <array>
 #include <iomanip>
 #include <thread>
@@ -46,7 +47,7 @@ struct Fixture {
   std::shared_ptr<h1_policy::PolicyNode> node;
   rclcpp::Node::SharedPtr client_node;
   rclcpp::executors::SingleThreadedExecutor executor;
-  Fixture(const std::string& model, bool enabled = false, bool sim = false, const std::string& command_mode = "torque", int budget = -1, bool nav = false, bool continuous = false, double max_policy_seconds = 0, bool trained = false, double max_linear_speed = .2, double max_angular_speed = .5) {
+  Fixture(const std::string& model, bool enabled = false, bool sim = false, const std::string& command_mode = "torque", int budget = -1, bool nav = false, bool continuous = false, double max_policy_seconds = 0, bool trained = false, double max_linear_speed = .2, double max_angular_speed = .5, bool remote_enabled = false, bool straight_only = false) {
     simulation_profile = sim;
     auto fake = std::make_unique<FakeIo>(); io = fake.get();
     rclcpp::NodeOptions options;
@@ -70,6 +71,8 @@ struct Fixture {
       rclcpp::Parameter("max_policy_seconds", max_policy_seconds),
       rclcpp::Parameter("max_linear_speed", max_linear_speed),
       rclcpp::Parameter("max_angular_speed", max_angular_speed),
+      rclcpp::Parameter("enable_remote_velocity", remote_enabled),
+      rclcpp::Parameter("remote_straight_only", straight_only),
       rclcpp::Parameter("protection_profile", trained ? "train_20261106" : "legacy"),
       rclcpp::Parameter("train_guard_speed_limits_sdk", std::vector<double>(27, 1.0)),
       rclcpp::Parameter("train_guard_position_lower_sdk", std::vector<double>(27, -3.0)),
@@ -101,12 +104,15 @@ struct Fixture {
     if (corrupt) s.crc() ^= 1;
     io->callback(s);
   }
-  void trained_state(float velocity = 0.f, int joint = 0, float position_delta = 0.f, bool corrupt = false) {
+  void trained_state(float velocity = 0.f, int joint = 0, float position_delta = 0.f, bool corrupt = false,
+      float remote_ly = 0.f, float remote_rx = 0.f) {
     State s{}; s.tick() = ++tick; s.mode_machine() = 6; s.mode_pr() = 0;
     s.imu_state().quaternion()[0] = 1;
     auto defaults = h1_policy::to_sdk(h1_policy::defaults());
     for (int i = 0; i < 27; ++i) s.motor_state()[i].q() = defaults[i];
     s.motor_state()[joint].q() += position_delta; s.motor_state()[joint].dq() = velocity;
+    std::memcpy(s.wireless_remote().data() + 8, &remote_rx, sizeof(remote_rx));
+    std::memcpy(s.wireless_remote().data() + 20, &remote_ly, sizeof(remote_ly));
     s.crc() = crc32_core(reinterpret_cast<uint32_t*>(&s), (sizeof(s) >> 2) - 1);
     if (corrupt) s.crc() ^= 1;
     io->callback(s);
@@ -496,6 +502,60 @@ void continuous_navigation_commands(const std::string& model) {
   CHECK(f.call("revoke_output").success); CHECK(f.status().find("navigation_ready=false") != std::string::npos);
 }
 
+void remote_pd_diagnostics(const std::string& model) {
+  Fixture f(model, true, false, "position_pd", 0, true, true, 0, true, .12, .1, true);
+  f.trained_state(); f.trained_state();
+  CHECK(f.call("authorize_output").success); f.pump();
+  CHECK(f.call("fix_stand").success); f.pump();
+  f.clock += 3.01; f.trained_state(); f.pump();
+  CHECK(f.call("arm_hold_stand").success); f.pump();
+  f.clock += 3.01; f.trained_state(); f.pump();
+  CHECK(f.call("arm_hold").success); f.pump();
+  f.clock += 3.01; f.trained_state(); f.pump(70);
+  CHECK(f.status().find("output_transition=none") != std::string::npos);
+  CHECK(f.status().find("last_remote_pd_cmd=") == std::string::npos);
+  f.clock += .02;
+  f.trained_state(0, 0, 0, false, 0.f, .97f);
+  f.pump();
+  auto status = f.status();
+  CHECK(status.find("remote_rx=0.97") != std::string::npos);
+  CHECK(status.find("remote_source=remote") != std::string::npos);
+  CHECK(status.find("last_remote_pd_ly_rx=0,0.97") != std::string::npos);
+  CHECK(status.find("last_remote_pd_cmd=0,0,-0.1") != std::string::npos);
+  f.clock += .02; f.trained_state(); f.pump();
+  status = f.status();
+  CHECK(status.find("remote_source=zero") != std::string::npos);
+  CHECK(status.find("policy_cmd=0,0,0") != std::string::npos);
+  CHECK(status.find("last_remote_pd_cmd=0,0,-0.1") != std::string::npos);
+  CHECK(f.call("revoke_output").success); CHECK(f.status().find("navigation_ready=false") != std::string::npos);
+}
+
+
+
+void remote_straight_diagnostics(const std::string& model) {
+  Fixture f(model, true, false, "position_pd", 0, true, true, 0, true, .2, .1, true, true);
+  f.trained_state(); f.trained_state();
+  CHECK(f.call("authorize_output").success); f.pump();
+  CHECK(f.call("fix_stand").success); f.pump();
+  f.clock += 3.01; f.trained_state(); f.pump();
+  CHECK(f.call("arm_hold_stand").success); f.pump();
+  f.clock += 3.01; f.trained_state(); f.pump();
+  CHECK(f.call("arm_hold").success); f.pump();
+  f.clock += 3.01; f.trained_state(); f.pump(70);
+  auto pub = f.client_node->create_publisher<geometry_msgs::msg::Twist>("/cmd_vel_final", 10);
+  geometry_msgs::msg::Twist nav; nav.linear.x = .18; nav.angular.z = .08;
+  f.clock += .02; f.trained_state(0, 0, 0, false, .5f, 0.f); pub->publish(nav); f.pump(70);
+  auto status = f.status();
+  CHECK(status.find("remote_source=remote") != std::string::npos);
+  CHECK(status.find("policy_cmd=0.06,0,0") != std::string::npos);
+  f.clock += .02; f.trained_state(); pub->publish(nav); f.pump(70);
+  status = f.status();
+  CHECK(status.find("remote_source=remote") != std::string::npos);
+  CHECK(status.find("policy_cmd=0,0,0") != std::string::npos);
+  f.clock += .02; f.trained_state(0, 0, 0, false, .8f, .2f); pub->publish(nav); f.pump(70);
+  CHECK(f.status().find("policy_cmd=0,0,0") != std::string::npos);
+  CHECK(f.call("revoke_output").success);
+}
 
 void reject_continuous_misconfiguration(const std::string& model) {
   bool rejected = false; try { Fixture f(model, true, false, "torque", 0, true, true); } catch (const std::runtime_error&) { rejected = true; } CHECK(rejected);
@@ -595,9 +655,16 @@ void trained_position_limit_integration(const std::string& model) {
 }
 
 int main(int argc, char** argv) {
-  if (argc != 2) { std::cerr << "usage: node_integration_test MODEL\n"; return 2; }
+  const bool remote_only = argc == 3 && std::string(argv[2]) == "--remote-only";
+  if (argc != 2 && !remote_only) { std::cerr << "usage: node_integration_test MODEL [--remote-only]\n"; return 2; }
   rclcpp::init(argc, argv);
   try {
+    if (remote_only) {
+      remote_pd_diagnostics(argv[1]);
+      remote_straight_diagnostics(argv[1]);
+      rclcpp::shutdown();
+      return 0;
+    }
     disabled_and_shadow(argv[1]); authorized_budget(argv[1]);
     for (int kind = 0; kind < 3; ++kind) fault_case(argv[1], kind);
     slow_open(argv[1]); slow_open_fresh_state(argv[1]); simulation(argv[1]);

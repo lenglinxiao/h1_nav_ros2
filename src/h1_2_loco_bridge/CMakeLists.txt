@@ -106,6 +106,16 @@ if(BUILD_TESTING)
   target_include_directories(test_arm_trajectory PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
   )
+
+  ament_add_gtest(test_arm_route_settle test/test_arm_route_settle.cpp)
+  target_include_directories(test_arm_route_settle PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+  )
+
+  ament_add_gtest(test_arm_teach test/test_arm_teach.cpp)
+  target_include_directories(test_arm_teach PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+  )
 endif()
 
 ament_package()

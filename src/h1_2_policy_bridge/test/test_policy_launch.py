@@ -40,6 +40,10 @@ class LaunchParametersTest(unittest.TestCase):
         self.assertIs(params['continuous_policy_navigation'], False)
         self.assertIs(params['enable_navigation_commands'], False)
         self.assertIs(params['enable_remote_velocity'], False)
+        self.assertIs(params['remote_straight_only'], False)
+        self.assertEqual(params['max_linear_speed'], 0.20)
+        self.assertEqual(params['max_lateral_speed'], 0.15)
+        self.assertEqual(params['max_angular_speed'], 0.25)
         for name in ('enable_hardware_output', 'operator_confirmed_debug_mode',
                      'operator_confirmed_exclusive_control'):
             self.assertIs(params[name], False)
@@ -52,7 +56,7 @@ class LaunchParametersTest(unittest.TestCase):
                                 'operator_confirmed_exclusive_control': 'false',
                                 'continuous_policy_navigation': 'true',
                                 'enable_navigation_commands': 'true',
-                                'enable_remote_velocity': 'true'})
+                                'enable_remote_velocity': 'true', 'remote_straight_only': 'true'})
         self.assertEqual(params['profile'], 'hardware')
         self.assertEqual(params['network_interface'], 'eth0')
         self.assertEqual(params['dds_domain'], 0)
@@ -64,6 +68,7 @@ class LaunchParametersTest(unittest.TestCase):
         self.assertIs(params['continuous_policy_navigation'], True)
         self.assertIs(params['enable_navigation_commands'], True)
         self.assertIs(params['enable_remote_velocity'], True)
+        self.assertIs(params['remote_straight_only'], True)
 
     def test_sim_position_pd_option(self):
         self.assertEqual(self.evaluate({'joint_command_mode': 'position_pd'})['joint_command_mode'], 'position_pd')

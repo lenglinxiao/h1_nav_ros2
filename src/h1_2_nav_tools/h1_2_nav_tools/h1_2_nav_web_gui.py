@@ -2,10 +2,13 @@ import argparse
 import errno
 import fcntl
 import json
+import math
 import os
 import signal
 import signal
 import shlex
+import tempfile
+import re
 import subprocess
 import sys
 import threading
@@ -15,6 +18,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import rclpy
+from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 from cv_bridge import CvBridge
 try:
     from h1_2_icp_localization.msg import LocalizationStatus
@@ -26,10 +30,17 @@ except ModuleNotFoundError:
 from sensor_msgs.msg import CameraInfo, Image
 from std_srvs.srv import Trigger
 
+from h1_2_nav_tools.arm_action_tasks import (
+    ArmActionError, ArmActionStore, HAND_SIDES, hand_sides, route_task_issue,
+)
+from h1_2_nav_tools.arm_preview_sync import TeachFeedback, teach_launch_args
 from h1_2_nav_tools.camera_stream import (
     CameraFrameStore,
     encode_depth_jpeg,
     encode_rgb_jpeg,
+)
+from h1_2_nav_tools.online_map_points import (
+    export_path, map_artifact_signature, resolve_map_points, write_map_points,
 )
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.duration import Duration
@@ -43,6 +54,25 @@ from rclpy.qos import (
 from tf2_ros import Buffer, TransformListener
 
 
+class ArmTaskTooLong(ValueError):
+    pass
+
+
+def _write_atomic_pipe(stream, line):
+    """One bounded nonblocking write; callers serialize all stdin writers."""
+    data = line.encode("ascii")
+    fd = stream.fileno()
+    if len(data) > os.fpathconf(fd, "PC_PIPE_BUF"):
+        raise ArmTaskTooLong("任务过长，请减少点位后再执行。")
+    was_blocking = os.get_blocking(fd)
+    try:
+        os.set_blocking(fd, False)
+        if os.write(fd, data) != len(data):
+            raise OSError("命令只写入部分内容")
+    finally:
+        os.set_blocking(fd, was_blocking)
+
+
 CONFIG_PATH = Path.home() / ".ros" / "h1_2_nav_web_gui.json"
 CONFIG_WORKFLOW_VERSION = 2
 LOCALIZATION_REQUIRED_STABLE_SAMPLES = 5
@@ -50,7 +80,25 @@ LOCALIZATION_MAX_SCORE = 0.15
 LOCALIZATION_STATUS_TIMEOUT_SEC = 10.0
 LOCALIZATION_TF_TARGET_FRAME = "map"
 LOCALIZATION_TF_SOURCE_FRAME = "camera_init"
-GESTURE_OPTIONS = ["", "wave_hand", "shake_hand", "grab_pull"]
+GESTURE_OPTIONS = ["", "wave_hand", "shake_hand", "grab_pull", "onnx_armhold", "onnx_arm_release"]
+ARM_PREVIEW_ASSETS = {
+    "editor.js": "text/javascript; charset=utf-8",
+    "viewer.js": "text/javascript; charset=utf-8",
+    "vendor/three.module.js": "text/javascript; charset=utf-8",
+    "vendor/STLLoader.js": "text/javascript; charset=utf-8",
+    "vendor/OrbitControls.js": "text/javascript; charset=utf-8",
+    "vendor/three-mesh-bvh.module.js": "text/javascript; charset=utf-8",
+    "vendor/THREE_MESH_BVH_LICENSE": "text/plain; charset=utf-8",
+    "vendor/LICENSE": "text/plain; charset=utf-8",
+    "model/h1_2.urdf": "application/xml",
+    **{f"model/meshes/{name}": "model/stl" for name in (
+        "torso_link.STL", "right_shoulder_pitch_link.STL", "right_shoulder_roll_link.STL",
+        "right_shoulder_yaw_link.STL", "right_elbow_link.STL", "right_wrist_roll_link.STL",
+        "right_wrist_pitch_link.STL", "left_shoulder_pitch_link.STL", "left_shoulder_roll_link.STL",
+        "left_shoulder_yaw_link.STL", "left_elbow_link.STL", "left_wrist_roll_link.STL",
+        "left_wrist_pitch_link.STL", "wrist_yaw_link.STL",
+    )},
+}
 HEARTBEAT_TIMEOUT_SEC = max(0.5, float(os.environ.get("H1_2_WEB_HEARTBEAT_TIMEOUT_SEC", "2.0")))
 def configure_ros_environment():
     os.environ["ROS_LOCALHOST_ONLY"] = "0"
@@ -158,7 +206,9 @@ def normalize_task_profiles(config):
             point = point.strip()
             if point == "START" or point in points:
                 raise ValueError("START 不能作为巡航点，同一任务不能重复选择同一个点位。")
-            if not isinstance(gesture, str) or any(c in gesture for c in ",:\n\r"):
+            if (not isinstance(gesture, str) or any(c in gesture for c in ",\n\r") or
+                    ((":" in gesture or gesture.startswith("arm_task")) and
+                     not re.fullmatch(r"arm_task:[0-9a-f]{32}", gesture))):
                 raise ValueError("任务中的动作格式无效。")
             turn = step.get("turn", legacy_turns.get(point, ""))
             if not isinstance(turn, str) or turn not in ("", "cw", "ccw"):
@@ -388,6 +438,34 @@ class RosServiceBridge:
     def route_stop(self):
         return self._call_simple("stop_memory_route", self.stop_client, StopRoute.Request())
 
+    def arm_sdk_publishers(self):
+        try:
+            return [
+                {
+                    "node_name": endpoint.node_name,
+                    "node_namespace": endpoint.node_namespace,
+                    "topic_type": endpoint.topic_type,
+                }
+                for endpoint in self.node.get_publishers_info_by_topic("/arm_sdk")
+            ]
+        except Exception as exc:
+            self.logs.add("arm-teach", f"could not inspect /arm_sdk publishers: {exc}")
+            return None
+
+    def check_hand_channels(self, sides):
+        for side in sides:
+            cmd, state = f"/dex5/{side}/cmd", f"/dex5/{side}/state"
+            try:
+                writers = self.node.count_publishers(cmd)
+                readers = self.node.count_subscribers(cmd)
+                sources = self.node.count_publishers(state)
+            except Exception as exc:
+                raise ArmActionError(f"无法检查 {cmd} 和 {state} 通道。") from exc
+            if writers:
+                raise ArmActionError(f"{cmd} 已有发布者，请先停止其他手部控制。")
+            if not readers or sources != 1:
+                raise ArmActionError(f"{cmd} 需要接收端，{state} 需要唯一发布者。请检查灵巧手驱动。")
+
     def route_status(self):
         return self._route_status("memory_route_status", self.status_client)
 
@@ -562,13 +640,15 @@ class RosServiceBridge:
         }
 
     def execute_gesture(self, name):
-        if name not in ("wave_hand", "shake_hand", "reach_hand", "retract_hand"):
+        if name not in ("wave_hand", "shake_hand", "reach_hand", "retract_hand", "grab_pull", "onnx_armhold", "onnx_arm_release"):
             return {"success": False, "message": f"unsupported gesture: {name}", "sdk_ret": -1}
         if not self.gesture_client.wait_for_service(timeout_sec=0.2):
             return {"success": False, "message": "/h1_2_loco/execute_gesture is not available", "sdk_ret": -1}
         request = ExecuteGesture.Request()
         request.name = name
-        ok, result = self._wait_future(self.gesture_client.call_async(request))
+        # 抓握含站稳、最长 18 秒轨迹和交还，等待 24 秒 UDP 超时结果。
+        timeout = {"grab_pull": 26.0, "onnx_armhold": 20.0}.get(name, 5.0)
+        ok, result = self._wait_future(self.gesture_client.call_async(request), timeout=timeout)
         if not ok:
             return {"success": False, "message": str(result), "sdk_ret": -1}
         return {"success": bool(result.success), "message": result.message, "sdk_ret": int(result.sdk_ret)}
@@ -689,16 +769,17 @@ class RosServiceBridge:
                 self.localization_stable_samples + 1 if stable else 0
             )
 
-    def localization_status(self, online_camera_init=False):
+    def localization_status(self, online_camera_init=False, *, include_pose=False):
         if online_camera_init:
             try:
                 transform = self.tf_buffer.lookup_transform(
                     "camera_init", "body", rclpy.time.Time(), timeout=Duration(seconds=0.1)
                 )
                 stamp = rclpy.time.Time.from_msg(transform.header.stamp)
-                age = max(0.0, (self.node.get_clock().now() - stamp).nanoseconds / 1e9)
+                delta = (self.node.get_clock().now() - stamp).nanoseconds / 1e9
+                age = max(0.0, delta)
                 ready = stamp.nanoseconds > 0 and age <= 0.5
-                return {
+                status = {
                     "ready": ready,
                     "frame_id": "camera_init",
                     "age_sec": round(age, 3),
@@ -710,6 +791,19 @@ class RosServiceBridge:
                         if ready else f"在线位姿已过期：camera_init→body，{age:.2f}s"
                     ),
                 }
+                if ready and include_pose:
+                    translation = transform.transform.translation
+                    rotation = transform.transform.rotation
+                    position = {axis: getattr(translation, axis) for axis in "xyz"}
+                    orientation = {axis: getattr(rotation, axis) for axis in "xyzw"}
+                    if delta < -0.1 or not all(math.isfinite(value) for value in (
+                        *position.values(), *orientation.values()
+                    )) or not any(orientation.values()):
+                        status.update(ready=False, message="在线位姿无效，未记录点位。")
+                    else:
+                        status["pose"] = {"frame_id": "camera_init", "position": position,
+                                          "orientation": orientation}
+                return status
             except Exception as exc:
                 return {
                     "ready": False,
@@ -866,6 +960,12 @@ class UiOnlyRosBridge:
     def route_start(self):
         return self._blocked()
 
+    def arm_sdk_publishers(self):
+        return None
+
+    def check_hand_channels(self, sides):
+        raise ArmActionError("仅预览模式无法控制灵巧手。")
+
     def save_memory_point(self, _name, _overwrite=False):
         return self._blocked()
 
@@ -910,7 +1010,7 @@ class UiOnlyRosBridge:
         return self._route_status("示教巡航")
 
     @staticmethod
-    def localization_status():
+    def localization_status(online_camera_init=False):
         return {
             "ready": False,
             "stable_samples": 0,
@@ -952,10 +1052,18 @@ class ProcessManager:
         self.policy_exclusive_confirmed = False
         self.rviz_process = None
         self.voice_process = None
-        self.voice_bridge_process = None
         self.vision_process = None
         self.teaching_route_process = None
         self.teaching_record_process = None
+        self.arm_teaching_process = None
+        self.arm_teaching_output = ""
+        self.arm_teaching_enabled = False
+        self.arm_teaching_state = {}
+        self.arm_teaching_state_updated_at = 0.0
+        self.arm_feedback = TeachFeedback()
+        self.arm_task_stopping = False
+        self.arm_teach_command = None
+        self.arm_action_recording = None
         self.lock = threading.Lock()
         self._closed = False
 
@@ -974,11 +1082,426 @@ class ProcessManager:
             "policy_bridge": self._policy_bridge_state(),
             "rviz": self._process_state(self.rviz_process),
             "voice": self._process_state(self.voice_process),
-            "voice_bridge": self._process_state(self.voice_bridge_process),
             "vision": self._process_state(self.vision_process),
             "teaching_route": self._process_state(self.teaching_route_process),
             "teaching_record": self._process_state(self.teaching_record_process),
+            "arm_teaching": {
+                **self._process_state(self.arm_teaching_process),
+                "enabled": self.arm_teaching_enabled,
+                "output": self.arm_teaching_output,
+                "state": dict(self.arm_teaching_state),
+            },
+            "arm_action_recording": self._arm_action_recording_status(),
         }
+
+    def _arm_action_recording_status(self):
+        if not self.arm_action_recording:
+            return {"active": False, "directory": str(self.workspace_root / "config" / "taught_actions")}
+        recording = self.arm_action_recording
+        return {
+            "active": True,
+            "name": recording["name"],
+            "path": recording["path"],
+            "steps": [dict(step) for step in recording["steps"]],
+            "directory": str(self.workspace_root / "config" / "taught_actions"),
+        }
+
+    @staticmethod
+    def _arm_action_yaml(recording):
+        lines = [
+            "# Recorded right-arm action. Joint order: shoulder_pitch, shoulder_roll, shoulder_yaw, elbow, wrist_roll, wrist_pitch, wrist_yaw.",
+            "action:",
+            f"  name: {json.dumps(recording['name'], ensure_ascii=False)}",
+            "  version: 1",
+            "  steps:",
+        ]
+        for index, step in enumerate(recording["steps"], start=1):
+            joints = ", ".join(f"{value:.9g}" for value in step["joints"])
+            lines.extend([
+                f"    step_{index:03d}:",
+                f"      label: {json.dumps(step['label'], ensure_ascii=False)}",
+                f"      joints: [{joints}]",
+                f"      duration: {step['duration']:.3f}",
+                f"      hand: {step['hand']}",
+            ])
+        return "\n".join(lines) + "\n"
+
+    def _persist_arm_action(self):
+        recording = self.arm_action_recording
+        path = Path(recording["path"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
+        try:
+            with temporary.open("w", encoding="utf-8") as output:
+                output.write(self._arm_action_yaml(recording))
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, path)
+            return True
+        except OSError as exc:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.logs.add("arm-teach", f"action autosave failed: {exc}")
+            return False
+
+    def create_arm_action(self, name):
+        if not isinstance(name, str):
+            return {"success": False, "message": "请输入动作名称。"}
+        name = name.strip()
+        if not name or len(name) > 40 or not re.fullmatch(r"[\w\u4e00-\u9fff -]+", name, re.UNICODE):
+            return {"success": False, "message": "动作名称限 1–40 个字母、数字、中文、空格、下划线或连字符。"}
+        with self.lock:
+            if self.arm_action_recording:
+                return {"success": False, "message": "当前已有动作正在录制；请先完成或重启页面服务。"}
+            directory = self.workspace_root / "config" / "taught_actions"
+            path = directory / f"{name}.yaml"
+            if path.exists():
+                return {"success": False, "message": f"动作文件已存在，不会覆盖：{path}"}
+            self.arm_action_recording = {"name": name, "path": str(path), "steps": []}
+            if not self._persist_arm_action():
+                self.arm_action_recording = None
+                return {"success": False, "message": "无法创建动作文件，请检查工作区目录权限。"}
+            self.logs.add("arm-teach", f"created action recording: {path}")
+            return {"success": True, "message": f"已创建动作并开始录制：{path}", "path": str(path)}
+
+    def record_arm_action_step(self, label, duration, hand):
+        if not isinstance(label, str):
+            return {"success": False, "message": "请填写步骤名称。"}
+        label = label.strip()
+        if not label or len(label) > 40 or any(ord(char) < 32 for char in label):
+            return {"success": False, "message": "步骤名称需为 1–40 个可见字符。"}
+        try:
+            duration = float(duration)
+        except (TypeError, ValueError):
+            return {"success": False, "message": "步骤时长必须是数字。"}
+        if not 0.1 <= duration <= 30.0 or hand not in ("open", "fist"):
+            return {"success": False, "message": "时长范围为 0.1–30 秒，手型选择张开或握拳。"}
+        with self.lock:
+            recording = self.arm_action_recording
+            process = self.arm_teaching_process
+            state = self.arm_teaching_state
+            if not recording:
+                return {"success": False, "message": "请先新建动作。"}
+            if not self._is_running(process) or not self.arm_teaching_enabled or state.get("enabled") is not True:
+                return {"success": False, "message": "请先启动示教并启用 arm_sdk，调到稳定姿势后再记录步骤。"}
+            if (not isinstance(state.get("state_age"), (int, float)) or state["state_age"] > 0.1
+                    or time.monotonic() - self.arm_teaching_state_updated_at > 1.5):
+                return {"success": False, "message": "LowState 已陈旧，拒绝记录。"}
+            joints = state.get("actual")
+            if not isinstance(joints, list) or len(joints) != 7:
+                return {"success": False, "message": "没有有效的 7 轴实测关节角。"}
+            try:
+                joints = [float(value) for value in joints]
+            except (TypeError, ValueError):
+                return {"success": False, "message": "实测关节角无效。"}
+            if any(not math.isfinite(value) for value in joints):
+                return {"success": False, "message": "实测关节角包含无效数值。"}
+            step = {"label": label, "joints": joints, "duration": duration, "hand": hand}
+            recording["steps"].append(step)
+            if not self._persist_arm_action():
+                recording["steps"].pop()
+                return {"success": False, "message": "动作步骤写入失败；未保留此次记录。"}
+            self.logs.add("arm-teach", f"recorded action step {len(recording['steps'])}: {label}")
+            return {"success": True, "message": f"已记录第 {len(recording['steps'])} 步并自动保存。", "path": recording["path"], "step_count": len(recording["steps"])}
+
+    def undo_arm_action_step(self):
+        with self.lock:
+            recording = self.arm_action_recording
+            if not recording or not recording["steps"]:
+                return {"success": False, "message": "当前动作没有可撤销的步骤。"}
+            step = recording["steps"].pop()
+            if not self._persist_arm_action():
+                recording["steps"].append(step)
+                return {"success": False, "message": "撤销步骤写入失败。"}
+            return {"success": True, "message": f"已撤销“{step['label']}”，文件已同步更新。", "step_count": len(recording["steps"])}
+
+    def finish_arm_action(self):
+        with self.lock:
+            recording = self.arm_action_recording
+            if not recording:
+                return {"success": False, "message": "当前没有正在录制的动作。"}
+            if not recording["steps"]:
+                return {"success": False, "message": "动作还没有步骤，不能完成。"}
+            self.arm_action_recording = None
+            self.logs.add("arm-teach", f"finished action recording: {recording['path']}")
+            return {"success": True, "message": f"动作已完成并保存在 {recording['path']}", "path": recording["path"]}
+
+    def start_arm_teaching(self, arm_sdk_publishers):
+        with self.lock:
+            if self._is_running(self.arm_teaching_process):
+                return {"success": False, "message": "手臂示教进程已经运行。"}
+            status = self.status()
+            if status["navigation"]["running"] or status["policy_bridge"]["running"]:
+                return {"success": False, "message": "请先停止导航和 ONNX 控制桥，再启动手臂示教。"}
+            if status["voice"]["running"] or status["teaching_route"]["running"]:
+                return {"success": False, "message": "请先停止语音服务和示教巡航，再启动手臂示教。"}
+            if arm_sdk_publishers is None:
+                return {"success": False, "message": "无法读取 /arm_sdk 发布者状态；未启动示教进程。"}
+            if arm_sdk_publishers:
+                return {"success": False, "message": f"发现 {len(arm_sdk_publishers)} 个 /arm_sdk 发布者；请先确认并停止它们。"}
+
+            self.arm_teaching_output = str(
+                Path(tempfile.gettempdir()) / f"h1_2_taught_arm_poses_{time.time_ns()}.yaml"
+            )
+            generation = self.arm_feedback.begin_generation()
+            self.arm_task_stopping = False
+            command = self._arm_teach_argv(generation, False, "ready")
+            if command is None:
+                return {"success": False, "message": "未找到已构建的 grab_pull_demo 或安装配置；请先在机器人 PC 本机构建 h1_2_loco_bridge。"}
+            self.arm_teaching_enabled = False
+            self.arm_teaching_state = {}
+            self.arm_teaching_state_updated_at = 0.0
+            # The web process needs ROS libraries, but the Unitree SDK binary
+            # has its own CycloneDDS in RUNPATH. Inheriting ROS LD_LIBRARY_PATH
+            # mixes incompatible libddsc/libddscxx versions and corrupts heap
+            # state during DDS teardown.
+            self.arm_teaching_process = self._start(
+                "arm-teach", command, env={"LD_LIBRARY_PATH": None}, stdin_pipe=True
+            )
+            return {"success": True, "message": "手臂示教已启动为只读状态。", "output": self.arm_teaching_output}
+
+    def _arm_teach_argv(self, generation, enable_on_start, pose, side="right"):
+        executable = self.workspace_root / "install" / "h1_2_loco_bridge" / "lib" / "h1_2_loco_bridge" / "grab_pull_demo"
+        config = self.workspace_root / "install" / "h1_2_loco_bridge" / "share" / "h1_2_loco_bridge" / "config" / "grab_pull.yaml"
+        if self.arm_teach_command:
+            binary = list(self.arm_teach_command)
+        elif not executable.is_file() or not os.access(executable, os.X_OK) or not config.is_file():
+            return None
+        else:
+            binary = [str(executable)]
+        interface = os.environ.get("H1_2_NETWORK_INTERFACE", "eth0").strip() or "eth0"
+        return teach_launch_args(
+            binary, config, interface, self.arm_teaching_output, generation, enable_on_start, pose, side
+        )
+
+    def _jog_arm_teaching(self, command, expected_target):
+        match = re.fullmatch(r"jog(?: (left|right))? ([1-7]) ([+-])", command)
+        if match is None:
+            return {"success": False, "message": "不支持的示教命令。"}
+        side = match.group(1) or "right"
+        joint = int(match.group(2))
+        direction = match.group(3)
+        with self.lock:
+            process = self.arm_teaching_process
+            if not self._is_running(process) or process.stdin is None or not self.arm_teaching_enabled or self.arm_task_stopping:
+                return {"success": False, "message": "输出尚未启用；请先通过现场确认启用。"}
+            decision = self.arm_feedback.reserve_jog(joint, direction, expected_target, time.monotonic(), side)
+            if not decision["ok"]:
+                return {"success": False, "message": decision["message"]}
+            command_id = decision["command_id"]
+            try:
+                process.stdin.write(decision["line"] + "\n")
+                process.stdin.flush()
+            except (BrokenPipeError, OSError) as exc:
+                return {"success": False, "message": f"示教进程命令通道已关闭：{exc}"}
+            self.arm_feedback.mark_sent(command_id)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with self.lock:
+                ack = self.arm_feedback.ack(command_id)
+            if ack is not None:
+                self.logs.add("arm-teach", f"jog {command_id} {ack['phase']}")
+                return {"success": ack["success"], "message": ack["message"], "phase": ack["phase"], "command_id": command_id}
+            time.sleep(0.02)
+        return {"success": False, "message": "点动没有收到控制进程确认，已停止继续发送。", "command_id": command_id}
+
+    def execute_arm_task(self, store, payload, heartbeat_ok, check_hand_channels=None):
+        required = {"id", "revision", "confirm_exclusive", "confirm_supported"}
+        if not isinstance(payload, dict) or set(payload) - {"point_index", "confirm_hands"} != required:
+            return {"success": False, "message": "任务执行请求字段无效。"}
+        if payload["confirm_exclusive"] is not True or payload["confirm_supported"] is not True:
+            return {"success": False, "message": "请确认 arm_sdk 独占及手臂支撑和活动范围。"}
+        if type(payload["revision"]) is not int:
+            return {"success": False, "message": "任务版本无效。"}
+        try:
+            task = store.get_task(payload["id"])
+            if task["revision"] != payload["revision"]:
+                raise ArmActionError("任务版本已变化，请重新加载。", 409)
+            if "point_index" in payload:
+                index = payload["point_index"]
+                if type(index) is not int or not 0 <= index < len(task["points"]):
+                    raise ArmActionError("点位索引无效，请重新加载任务。")
+                points = [task["points"][index]]
+            else:
+                points = task["points"]
+            hand_points = [hand_sides(point) for point in points]
+            sides = sorted({side for selected in hand_points for side in selected})
+            if sides:
+                if payload.get("confirm_hands") is not True:
+                    raise ArmActionError("请确认灵巧手净空且无其他手部控制程序。")
+                if check_hand_channels is None:
+                    raise ArmActionError("无法检查灵巧手通道。")
+                if sum(p["duration"] for p in points) + 3 * sum(map(bool, hand_points)) > 60:
+                    raise ArmActionError("手臂动作与灵巧手动作合计超过 60 秒。")
+        except ArmActionError as exc:
+            return {"success": False, "message": str(exc)}
+        with self.lock:
+            process = self.arm_teaching_process
+            status = self.status()
+            if (not heartbeat_ok() or not self._is_running(process) or process.stdin is None
+                    or not self.arm_teaching_enabled or self.arm_task_stopping
+                    or any(status[key]["running"] for key in
+                           ("navigation", "policy_bridge", "voice", "teaching_route", "teaching_record"))):
+                return {"success": False, "message": "心跳或示教状态未就绪，或存在其他运动进程。"}
+            reservation = self.arm_feedback.reserve_play(time.monotonic(), task.get("arm", "right"))
+            if not reservation["ok"]:
+                return {"success": False, "message": reservation["message"]}
+        command_id = reservation["command_id"]
+        sent = False
+        try:
+            from h1_2_nav_tools.arm_action_collision import check_action_path
+            check_action_path(reservation["target"], points, actual=reservation["actual"],
+                              arm=task.get("arm", "right"))
+            if sides:
+                check_hand_channels(sides)
+            with self.lock:
+                status = self.status()
+                if (self.arm_teaching_process is not process or not self._is_running(process)
+                        or not self.arm_teaching_enabled or self.arm_task_stopping or not heartbeat_ok()
+                        or any(status[key]["running"] for key in
+                               ("navigation", "policy_bridge", "voice", "teaching_route", "teaching_record"))
+                        or not self.arm_feedback.play_still_valid(reservation, time.monotonic())):
+                    return {"success": False, "message": "校验期间状态发生变化，任务未发送。"}
+                with store._locked():
+                    current = store.get_task(payload["id"])
+                    if current != task:
+                        return {"success": False, "message": "校验期间任务发生变化，任务未发送。"}
+                    values = ["play_hands" if sides else "play", str(command_id), str(len(points))]
+                    if task.get("arm", "right") == "left":
+                        values.append("left")
+                    values.extend(format(value, ".10g") for value in reservation["target"])
+                    for point in points:
+                        values.append(format(point["duration"], ".10g"))
+                        values.extend(format(value, ".10g") for value in point["joints"])
+                        if sides:
+                            values.extend(point.get(side + "_hand", "none") for side in HAND_SIDES)
+                    # A failed flush may still have delivered bytes: keep the reservation
+                    # latched and request handback instead of allowing a retry.
+                    sent = True
+                    try:
+                        _write_atomic_pipe(process.stdin, " ".join(values) + "\n")
+                    except ArmTaskTooLong:
+                        sent = False
+                        raise
+        except ArmTaskTooLong as exc:
+            return {"success": False, "message": str(exc)}
+        except (ArmActionError, ImportError) as exc:
+            return {"success": False, "message": f"任务校验失败：{exc}"}
+        except (BrokenPipeError, OSError) as exc:
+            if sent:
+                self.stop_arm_teaching()
+            return {"success": False, "phase": "unknown", "command_id": command_id,
+                    "message": f"命令发送结果不确定，已请求交还：{exc}"}
+        finally:
+            if not sent:
+                self.arm_feedback.release_reservation(command_id)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            result = self.arm_feedback.ack_play(command_id)
+            if result is not None:
+                if result["phase"] in ("fault", "cancelled"):
+                    self.stop_arm_teaching()
+                return {**result, "command_id": command_id,
+                        "message": "任务已接受。" if result["success"] else "任务被控制进程拒绝。"}
+            time.sleep(0.02)
+        self.stop_arm_teaching()
+        return {"success": False, "phase": "unknown", "command_id": command_id,
+                "message": "任务确认超时，已请求交还；请查看状态，勿重试。"}
+
+    def command_arm_teaching(self, command, arm_sdk_publishers=None, confirm_exclusive=False, confirm_supported=False, expected_target=None):
+        allowed = {"show", "enable", "select chest", "select ready", "select pull_back", "save", "quit",
+                   "side left", "side right"}
+        if isinstance(command, str) and re.fullmatch(r"jog(?: (?:left|right))? [1-7] [+-]", command):
+            return self._jog_arm_teaching(command, expected_target)
+        if not isinstance(command, str) or command not in allowed:
+            return {"success": False, "message": "不支持的示教命令。"}
+        with self.lock:
+            process = self.arm_teaching_process
+            if not self._is_running(process) or process.stdin is None:
+                return {"success": False, "message": "手臂示教进程未运行。"}
+            if command != "quit" and self.arm_feedback.motion_busy():
+                return {"success": False, "message": "任务或命令进行中，请等待完成或交还。"}
+            if command == "enable":
+                if confirm_exclusive is not True or confirm_supported is not True:
+                    return {"success": False, "message": "启用输出前需要确认 arm_sdk 独占和手臂支撑/活动范围。"}
+                get_publishers = arm_sdk_publishers if callable(arm_sdk_publishers) else lambda: arm_sdk_publishers
+                writers = get_publishers()
+                if writers is None or len(writers) != 0:
+                    return {"success": False, "message": "检测到 /arm_sdk 发布者或无法确认发布者状态；拒绝启用。"}
+                if self.status()["navigation"]["running"] or self.status()["policy_bridge"]["running"]:
+                    return {"success": False, "message": "导航或 ONNX 控制桥正在运行；拒绝启用示教输出。"}
+                selected_side = self.arm_teaching_state.get("side")
+                if selected_side not in ("left", "right"):
+                    return {"success": False, "message": "尚未确认当前手臂，请等待读取实机状态后再启用点动。"}
+                # Do not initialize a LowCmd writer inside the already-running
+                # read-only DDS process. Tear it down and start a dedicated
+                # output process with the writer initialized before first write.
+                try:
+                    process.stdin.write("quit\n")
+                    process.stdin.flush()
+                    process.wait(timeout=6.0)
+                except (BrokenPipeError, OSError, subprocess.TimeoutExpired) as exc:
+                    return {"success": False, "message": f"只读示教未能完成退出，拒绝启用输出：{exc}"}
+                if process.returncode != 0:
+                    return {"success": False, "message": f"只读示教异常退出 ({process.returncode})，拒绝启用输出。"}
+                writers_after_exit = get_publishers()
+                if writers_after_exit is None or len(writers_after_exit) != 0:
+                    return {"success": False, "message": "只读进程退出后仍检测到 /arm_sdk 发布者；拒绝启动输出进程。"}
+
+                self.arm_teaching_process = None
+                self.arm_teaching_enabled = False
+                selected_pose = str(self.arm_teaching_state.get("selected_pose", "ready"))
+                if selected_pose not in ("chest", "ready", "pull_back"):
+                    selected_pose = "ready"
+                generation = self.arm_feedback.begin_generation()
+                self.arm_task_stopping = False
+                self.arm_teaching_state = {}
+                self.arm_teaching_state_updated_at = 0.0
+                command_line = self._arm_teach_argv(generation, True, selected_pose, selected_side)
+                if command_line is None:
+                    return {"success": False, "message": "示教程序或配置在启用阶段不可用。"}
+                self.arm_teaching_process = self._start(
+                    "arm-teach", command_line, env={"LD_LIBRARY_PATH": None}, stdin_pipe=True
+                )
+                self.arm_teaching_enabled = True
+                self.logs.add("arm-teach", "read-only process exited; dedicated DDS writer process starting")
+                return {"success": True, "message": "已通过新 DDS 进程启用手臂输出；正在初始化并等待 LowState。"}
+            if command == "quit":
+                self.arm_task_stopping = True
+            try:
+                process.stdin.write(command + "\n")
+                process.stdin.flush()
+            except (BrokenPipeError, OSError) as exc:
+                return {"success": False, "message": f"示教进程命令通道已关闭：{exc}"}
+            if command == "enable":
+                self.arm_teaching_enabled = True
+            elif command == "quit":
+                self.arm_teaching_enabled = False
+            self.logs.add("arm-teach", f"web command: {command}")
+            return {"success": True, "message": f"已发送示教命令：{command}"}
+
+    def stop_arm_teaching(self):
+        with self.lock:
+            process = self.arm_teaching_process
+            if not self._is_running(process):
+                return {"success": False, "message": "手臂示教进程未运行。"}
+            self.arm_task_stopping = True
+            if process.stdin is not None:
+                try:
+                    _write_atomic_pipe(process.stdin, "quit\n")
+                except (BrokenPipeError, OSError, ArmTaskTooLong):
+                    try:
+                        process.send_signal(signal.SIGINT)
+                    except (OSError, ProcessLookupError):
+                        pass
+            self.arm_teaching_enabled = False
+        try:
+            process.wait(timeout=6.0)
+            return {"success": process.returncode == 0, "message": "手臂示教已完成退出和权重交还。" if process.returncode == 0 else f"示教进程退出码 {process.returncode}。"}
+        except subprocess.TimeoutExpired:
+            return {"success": False, "message": "正在等待示教进程完成权重交还；请查看状态，勿重复启动。"}
 
     @staticmethod
     def _policy_bridge_state():
@@ -996,6 +1519,8 @@ class ProcessManager:
 
     def start_policy_bridge(self, payload):
         with self.lock:
+            if self._is_running(self.arm_teaching_process):
+                return {"success": False, "message": "手臂示教正在运行；请先退出示教并确认控制权已交还。"}
             if self._is_running(self.policy_start_process):
                 return {"success": False, "message": "ONNX 控制桥正在启动，请等待状态更新。"}
             if self._policy_bridge_state()["running"]:
@@ -1044,17 +1569,15 @@ class ProcessManager:
 
     def start_navigation(self, args):
         with self.lock:
-            if self._external_navigation():
-                return {"success": False, "message": "导航已由其他终端启动，请先接管或停止当前实例。"}
+            if self._is_running(self.arm_teaching_process):
+                return {"success": False, "message": "手臂示教正在运行；请先退出示教并确认控制权已交还。"}
             script = self.workspace_root / "run_ai_slam_nav.sh"
             if not script.is_file():
                 return {"success": False, "message": f"missing script: {script}"}
-            if args and args[0] in ("mode=save_map", "mode=save_pcd_map"):
-                label = "map-save" if args[0] == "mode=save_map" else "pcd-save"
-                self._start(label, [str(script), *args])
-                return {"success": True, "message": f"{label} process started"}
             if self._is_running(self.nav_process):
                 return {"success": False, "message": "navigation is already running"}
+            if self._external_navigation():
+                return {"success": False, "message": "导航已由其他终端启动，请先接管或停止当前实例。"}
             self.motion_backend = next(
                 (arg.split("=", 1)[1] for arg in args if arg.startswith("motion_backend=")),
                 "unitree",
@@ -1070,6 +1593,18 @@ class ProcessManager:
             self.nav_process = self._start("nav", [str(script), *args])
             return {"success": True, "message": "navigation process started"}
 
+    def save_map_snapshot(self, args):
+        label = "map-save" if args[0] == "mode=save_map" else "pcd-save"
+        with self.lock:
+            if self._is_running(self.arm_teaching_process):
+                return False, "请先退出手臂点动。"
+            script = self.workspace_root / "run_ai_slam_nav.sh"
+            if not script.is_file():
+                return False, f"missing script: {script}"
+            process = self._start(label, ["timeout", "-k", "2s", "25s", str(script), *args])
+        code = process.wait()
+        return code == 0, "地图已保存。" if code == 0 else f"地图保存失败（退出码 {code}），请查看日志。"
+
     def stop_all(self, payload=None):
         try:
             with self.lock:
@@ -1082,6 +1617,10 @@ class ProcessManager:
         self.stop_voice_control(payload or {})
         self.stop_teaching_record_runner()
         self.stop_teaching_route_runner()
+        if self._is_running(self.arm_teaching_process):
+            teach_result = self.stop_arm_teaching()
+            if not teach_result.get("success"):
+                return teach_result
         return result
 
     def _stop_navigation_stack(self):
@@ -1130,28 +1669,19 @@ class ProcessManager:
 
     def start_voice_control(self, payload=None):
         with self.lock:
-            if self._is_running(self.voice_process) or self._is_running(self.voice_bridge_process):
+            if self._is_running(self.arm_teaching_process):
+                return {"success": False, "message": "手臂示教正在运行；请先退出示教后再启动语音服务。"}
+            if self._is_running(self.voice_process):
                 return {"success": False, "message": "voice control is already running"}
             payload = payload or {}
             self.voice_process = self._start("voice-reader", self._voice_start_command(payload))
-            self.voice_bridge_process = self._start(
-                "voice-bridge",
-                ["ros2", "launch", "h1_2_nav_tools", "h1_2_voice_action_bridge.launch.py"],
-            )
             return {"success": True, "message": "voice control process started"}
 
     def stop_voice_control(self, payload=None):
         with self.lock:
-            stopped = False
-            if self._is_running(self.voice_bridge_process):
-                self.logs.add("voice-bridge", "terminating voice action bridge")
-                self.voice_bridge_process.terminate()
-                stopped = True
             if self._is_running(self.voice_process):
                 self.logs.add("voice-reader", "terminating voice reader")
                 self.voice_process.terminate()
-                stopped = True
-            if stopped:
                 return {"success": True, "message": "voice control terminate requested"}
             command = self._voice_stop_command(payload or {})
             if command:
@@ -1346,10 +1876,10 @@ class ProcessManager:
             for label, process in [
                 ("rviz", self.rviz_process),
                 ("voice-reader", self.voice_process),
-                ("voice-bridge", self.voice_bridge_process),
                 ("vision", self.vision_process),
                 ("teaching-route", self.teaching_route_process),
                 ("teaching-record", self.teaching_record_process),
+                ("arm-teach", self.arm_teaching_process),
             ]:
                 if self._is_running(process):
                     self.logs.add(label, "terminating on server shutdown")
@@ -1380,17 +1910,24 @@ class ProcessManager:
                 except (ProcessLookupError, PermissionError):
                     process.kill()
 
-    def _start(self, label, command, env=None):
+    def _start(self, label, command, env=None, stdin_pipe=False):
         self.logs.add(label, "$ " + " ".join(command))
+        child_env = os.environ.copy()
+        for key, value in (env or {}).items():
+            if value is None:
+                child_env.pop(key, None)
+            else:
+                child_env[key] = value
         process = subprocess.Popen(
             command,
             cwd=str(self.workspace_root),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            stdin=subprocess.PIPE if stdin_pipe else None,
             text=True,
             bufsize=1,
             start_new_session=True,
-            env={**os.environ, **env} if env else None,
+            env=child_env,
         )
         threading.Thread(target=self._read_stream, args=(label, "stdout", process.stdout), daemon=True).start()
         threading.Thread(target=self._read_stream, args=(label, "stderr", process.stderr), daemon=True).start()
@@ -1401,10 +1938,24 @@ class ProcessManager:
         if stream is None:
             return
         for line in stream:
-            self.logs.add(label, f"{stream_name}: {line.rstrip()}")
+            message = line.rstrip()
+            if label == "arm-teach":
+                observed = self.arm_feedback.observe_line(message, time.monotonic())
+                if observed is not None:
+                    self.arm_teaching_state = observed
+                    self.arm_teaching_enabled = observed.get("enabled") is True
+                    self.arm_teaching_state_updated_at = self.arm_feedback.updated_at
+            self.logs.add(label, f"{stream_name}: {message}")
 
     def _wait_process(self, label, process):
         code = process.wait()
+        if label == "arm-teach":
+            with self.lock:
+                if self.arm_teaching_process is process:
+                    self.arm_teaching_enabled = False
+                    state = dict(self.arm_teaching_state)
+                    state["enabled"] = False
+                    self.arm_teaching_state = state
         self.logs.add(label, f"exited code={code}")
 
     @staticmethod
@@ -1438,8 +1989,10 @@ class WebGuiApp:
         self.last_heartbeat = None
         self.watchdog_stop = threading.Event()
         self.loaded_task = None
+        self.online_mapping = None
         self.task_lock = threading.RLock()
         self.points_file = workspace_root / "maps" / "memory_points.json"
+        self.arm_action_store = ArmActionStore(workspace_root / "config" / "arm_action_tasks")
         self.logs = LogStore()
         self.processes = ProcessManager(workspace_root, self.logs)
         bridge_type = UiOnlyRosBridge if self.ui_only else RosServiceBridge
@@ -1473,7 +2026,10 @@ class WebGuiApp:
         while not self.watchdog_stop.wait(interval):
             if self.heartbeat_expired:
                 continue
-            if not self.processes.status()["navigation"]["running"]:
+            process_status = self.processes.status()
+            navigation_running = process_status["navigation"]["running"]
+            teaching_running = process_status["arm_teaching"]["running"]
+            if not navigation_running and not teaching_running:
                 continue
             with self.heartbeat_lock:
                 if self.last_heartbeat is None:
@@ -1481,12 +2037,15 @@ class WebGuiApp:
             age = self._heartbeat_age()
             if age <= timeout_sec:
                 continue
-            self.logs.add("web", f"browser heartbeat timed out after {age:.2f}s; stopping navigation")
+            self.logs.add("web", f"browser heartbeat timed out after {age:.2f}s; stopping active controls")
             self.heartbeat_expired = True
-            # The stop script sends zero velocity independently of ROS service availability.
-            self.processes.stop_navigation("browser heartbeat timeout")
-            self.ros.route_stop()
-            self.ros.teaching_route_stop()
+            if teaching_running:
+                self.processes.stop_arm_teaching()
+            if navigation_running:
+                # The stop script sends zero velocity independently of ROS service availability.
+                self.processes.stop_navigation("browser heartbeat timeout")
+                self.ros.route_stop()
+                self.ros.teaching_route_stop()
 
     def default_config(self):
         config = {
@@ -1585,7 +2144,8 @@ class WebGuiApp:
         return config
 
     def save_config(self, config):
-        normalize_task_profiles(config)
+        selected = normalize_task_profiles(config)
+        self.validate_route_arm_tasks(selected)
         if getattr(self, "pc4_profile", False):
             config["camera_preview_enabled"] = False
         for profile in config["task_profiles"]:
@@ -1645,6 +2205,9 @@ class WebGuiApp:
             ok, message = self.validate_navigation(payload)
             if not ok:
                 return {"success": False, "message": message}
+            mode = payload.get("run_mode")
+            if mode in ("save_map", "save_pcd_map"):
+                return self.save_map_snapshot(payload)
             if payload.get("motion_backend", "unitree") == "policy":
                 if not self.processes.status()["policy_bridge"].get("running"):
                     return {"success": False, "message": "请先启动 ONNX 控制并完成 ArmHold 准备。"}
@@ -1657,13 +2220,114 @@ class WebGuiApp:
                         return {"success": False, "message": "Policy 路线状态未知或非 idle；未启动导航栈。"}
                 payload = dict(payload)
                 payload["auto_start_route"] = False
-            result = self.processes.start_navigation(self.navigation_args(payload))
-            if result.get("success") and payload.get("run_mode") in ("online", "navigation"):
+            args = self.navigation_args(payload)
+            result = self.processes.start_navigation(args)
+            if result.get("success") and mode in ("online", "navigation"):
                 self.heartbeat_expired = False
                 self.loaded_task = task_execution_snapshot(payload)
-                if payload.get("run_mode") not in ("save_map", "save_pcd_map"):
-                    self.save_config(payload)
+                self.loaded_task["points_file"] = next(
+                    arg.split("=", 1)[1] for arg in args if arg.startswith("memory_points_file=")
+                )
+                self.online_mapping = None
+                if mode == "online" and payload.get("motion_backend", "unitree") == "unitree":
+                    self.online_mapping = {
+                        "process": self.processes.nav_process,
+                        "pcd": self.map_file(str(payload.get("pcd_prefix", "maps/h1_2_lab")) + ".pcd"),
+                        "points": {}, "saved": {},
+                    }
+                self.save_config(payload)
             return result
+
+    def map_file(self, value):
+        return (getattr(self, "workspace_root", Path(".")) / Path(value).expanduser()).resolve()
+
+    def navigation_points_file(self, payload, profile):
+        workspace = getattr(self, "workspace_root", Path("."))
+        original = self._task_points_file(workspace, profile)
+        if (payload.get("run_mode") != "navigation"
+                or not (workspace / "maps" / "tasks" / ".offline").is_dir()):
+            return original
+        grid = self.map_file(str(payload.get("map", "")))
+        cloud = self.map_file(str(payload.get("pcd", "")))
+        paths = (grid, grid.with_suffix(".pgm"), cloud)
+        candidate = export_path(workspace, profile["id"], paths)
+        if candidate.is_file():
+            try:
+                if resolve_map_points(candidate, map_artifact_signature(paths)):
+                    return candidate
+            except OSError:
+                pass
+        return original
+
+    def active_online_mapping(self):
+        session = getattr(self, "online_mapping", None)
+        if (session is not None and self.processes.nav_process is session["process"]
+                and session["process"].poll() is None):
+            return session
+        return None
+
+    def save_map_snapshot(self, payload):
+        mode = payload["run_mode"]
+        session = self.active_online_mapping()
+        if session is None:
+            saved, message = self.processes.save_map_snapshot(self.navigation_args(payload))
+            return {"success": saved, "message": message}
+
+        if mode == "save_map":
+            prefix = str(payload["map_prefix"])
+            paths = (self.map_file(prefix + ".yaml"), self.map_file(prefix + ".pgm"))
+        else:
+            paths = (self.map_file(str(payload["pcd_prefix"]) + ".pcd"),)
+            if paths[0] != session["pcd"]:
+                return {"success": False, "message": "3D 地图保存路径与本次建图启动时的路径不同。"}
+        before = []
+        for path in paths:
+            try:
+                before.append(map_artifact_signature((path,))[0])
+            except OSError:
+                before.append(None)
+
+        session["saved"].pop(mode, None)
+        saved, message = self.processes.save_map_snapshot(self.navigation_args(payload))
+        if not saved:
+            return {"success": False, "message": message}
+        try:
+            after = map_artifact_signature(paths)
+            if any(old == new for old, new in zip(before, after)):
+                return {"success": False, "message": "地图文件未更新，请查看保存日志。"}
+            if self.active_online_mapping() is not session:
+                return {"success": True, "message": "地图已保存。建图会话已结束，无法关联本次离线点位。"}
+            session["saved"][mode] = (paths, after)
+            if len(session["saved"]) != 2:
+                other = "3D 点云" if mode == "save_map" else "2D 地图"
+                return {"success": True, "message": f"地图已保存。保存本次建图的{other}后将生成离线点位。"}
+            grid, grid_signature = session["saved"]["save_map"]
+            cloud, cloud_signature = session["saved"]["save_pcd_map"]
+            map_paths = grid + cloud
+            signatures = grid_signature + cloud_signature
+            if map_artifact_signature(map_paths) != signatures:
+                return {"success": True, "message": "配套地图文件已变更，请在当前建图重新保存 2D 和 3D 地图。"}
+            profile = normalize_task_profiles(payload)
+            source = self._task_points_file(self.workspace_root, profile)
+            if not source.is_file():
+                return {"success": True, "message": "地图已保存。当前任务没有本次建图录入的点位。"}
+            document = json.loads(source.read_text(encoding="utf-8"))
+            if not isinstance(document, dict) or not isinstance(document.get("points"), dict):
+                return {"success": True, "message": "地图已保存。当前任务点位文件格式无效，未生成离线点位。"}
+            recorded = session["points"].get(profile["id"], {})
+            points = {
+                name: point for name, point in document.get("points", {}).items()
+                if isinstance(point, dict) and name in recorded
+                and (point.get("position"), point.get("orientation")) == recorded[name]
+            }
+            if (document.get("frame_id") not in ("map", "camera_init") or not points
+                    or any(step["point"] not in points for step in profile["steps"])):
+                return {"success": True, "message": "地图已保存。当前任务的路线点位未全部在本次建图录入，未生成离线点位。"}
+            destination = export_path(self.workspace_root, profile["id"], map_paths)
+            write_map_points(destination, signatures, {**document, "points": points})
+            return {"success": True, "message": f"地图已保存，已为「{profile['name']}」生成 map 点位。"}
+        except (OSError, ValueError) as exc:
+            return {"success": False, "message": f"地图保存进程结束，但无法确认配套离线点位：{exc}"}
 
     def start_policy_control(self, payload):
         with self.task_lock:
@@ -1684,6 +2348,11 @@ class WebGuiApp:
     def start_selected_task(self, payload):
         with self.task_lock:
             selected = task_execution_snapshot(payload)
+            profile = next(item for item in payload["task_profiles"] if item["id"] == selected["id"])
+            try:
+                self.validate_route_arm_tasks(profile)
+            except ValueError as exc:
+                return {"success": False, "message": str(exc)}
             process_status = self.processes.status()
             navigation = process_status["navigation"]
             if self.loaded_task is None and navigation.get("external"):
@@ -1710,13 +2379,20 @@ class WebGuiApp:
                     return {"success": False, "message": "Policy 路线服务不可用或当前路线未处于 idle。"}
             online_camera_init = navigation.get("run_mode") == "online"
             expected_frame = "camera_init" if online_camera_init else "map"
-            points_file = self._task_points_file(self.workspace_root, selected)
+            points_file = self.navigation_points_file(
+                {**payload, "run_mode": navigation.get("run_mode", payload.get("run_mode"))}, profile
+            )
+            loaded_points_file = self.loaded_task.get("points_file")
+            if loaded_points_file and points_file != Path(loaded_points_file):
+                return {"success": False, "message": "配套地图或点位已变更，请重新载入导航任务。"}
             try:
                 point_data = json.loads(points_file.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 return {"success": False, "message": f"无法读取任务点位：{exc}"}
             point_frame = str(point_data.get("frame_id", "map"))
-            if point_frame != expected_frame:
+            if point_frame != expected_frame and not (
+                {point_frame, expected_frame} <= {"map", "camera_init"}
+            ):
                 return {
                     "success": False,
                     "message": (
@@ -2011,18 +2687,36 @@ class WebGuiApp:
         name = str(name or "").strip()
         if not name or any(c in name for c in ",:\n\r"):
             return {"success": False, "message": "点位名称无效。"}
-        navigation = self.processes.status()["navigation"]
-        if navigation.get("running") and navigation.get("motion_backend") == "policy":
-            result = self.ros.policy_save_memory_point(name, overwrite)
-        else:
-            result = self.ros.save_memory_point(name, overwrite)
-        if not result.get("success"):
-            return result
         config = self.default_config()
         profile = next((item for item in config["task_profiles"] if item["id"] == task_id), None)
         if not profile:
             profile = {"id": task_id, "name": task_name}
         target = self._task_points_file(self.workspace_root, profile)
+        mapping = self.active_online_mapping()
+        navigation = self.processes.status()["navigation"]
+        loaded_task = self.loaded_task
+        if (navigation.get("running") and navigation.get("run_mode") == "navigation"
+                and loaded_task is not None and task_id == loaded_task["id"]
+                and loaded_task.get("points_file")):
+            target = Path(loaded_task["points_file"])
+        direct_capture = (
+            navigation.get("running") and not navigation.get("external")
+            and navigation.get("run_mode") == "online" and navigation.get("motion_backend") == "unitree"
+            and loaded_task is not None and task_id != loaded_task["id"]
+        )
+        if direct_capture:
+            loaded_file = self._task_points_file(self.workspace_root, loaded_task)
+            if target.resolve() == loaded_file.resolve():
+                return {"success": False, "message": "当前任务和已加载任务使用同一份点位文件，请为当前任务换一个名称。"}
+            result = self.ros.localization_status(online_camera_init=True, include_pose=True)
+            if not result["ready"]:
+                return {"success": False, "message": result["message"]}
+        else:
+            result = (self.ros.policy_save_memory_point(name, overwrite)
+                      if navigation.get("running") and navigation.get("motion_backend") == "policy"
+                      else self.ros.save_memory_point(name, overwrite))
+            if not result.get("success"):
+                return result
         try:
             configured = Path(str(profile.get("memory_points_file", ""))).expanduser() if str(profile.get("memory_points_file", "")).strip() else None
             source = target if target.exists() else configured if configured and configured.exists() else None
@@ -2032,7 +2726,9 @@ class WebGuiApp:
                 return {"success": False, "message": "ROS 未返回当前位姿。"}
             existing_frame = str(data.get("frame_id", "map"))
             pose_frame = str(pose.get("frame_id", "map"))
-            if data.get("points") and existing_frame != pose_frame:
+            if data.get("points") and existing_frame != pose_frame and not (
+                {existing_frame, pose_frame} <= {"map", "camera_init"}
+            ):
                 return {
                     "success": False,
                     "message": (
@@ -2041,16 +2737,29 @@ class WebGuiApp:
                     ),
                 }
             points = data.setdefault("points", {})
+            if direct_capture and name in points and not overwrite:
+                return {"success": False, "message": f"点位已存在：{name}"}
             record = points.get(name, {})
             record.update({"position": pose["position"], "orientation": pose["orientation"]})
             points[name] = record
-            data["frame_id"] = pose.get("frame_id", "map")
+            data["frame_id"] = "map" if pose_frame in {"map", "camera_init"} else pose_frame
             data["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent,
+                                                 prefix=".point-", delete=False) as stream:
+                    temporary = Path(stream.name)
+                    json.dump(data, stream, ensure_ascii=False, indent=2)
+                temporary.replace(target)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
         except (OSError, ValueError) as exc:
-            return {"success": False, "message": f"点位已保存到 ROS，但写入任务文件失败：{exc}"}
-        return {"success": True, "message": f"已记录点位：{name}"}
+            return {"success": False, "message": f"写入任务点位文件失败：{exc}"}
+        if mapping is not None and self.active_online_mapping() is mapping and pose_frame == "camera_init":
+            mapping["points"].setdefault(task_id, {})[name] = (pose["position"], pose["orientation"])
+        return {"success": True, "message": f"已在「{profile['name']}」记录点位：{name}"}
 
     def delete_task_points(self, task_id, task_name, configured_file=""):
         if str(task_id) == "default":
@@ -2070,8 +2779,27 @@ class WebGuiApp:
             return {"success": False, "message": f"删除任务点位文件失败：{exc}"}
         return {"success": True, "message": "任务点位文件已删除。"}
 
+    def validate_route_arm_tasks(self, profile):
+        for step in profile["steps"]:
+            gesture = step["gesture"]
+            if not gesture.startswith("arm_task:"):
+                continue
+            if os.environ.get("H1_2_ROUTE_ARM_TASKS") != "1":
+                raise ValueError("路线手臂任务未启用，请移除该动作或启用服务配置。")
+            try:
+                task = self.arm_action_store.get_task(gesture.removeprefix("arm_task:"))
+                issue = route_task_issue(task)
+                if issue:
+                    raise ValueError(issue)
+            except (ArmActionError, OSError) as exc:
+                raise ValueError(f"路线引用的手臂任务不可用：{gesture}（{exc}）") from exc
+
     def validate_navigation(self, payload):
-        normalize_task_profiles(payload)
+        selected = normalize_task_profiles(payload)
+        try:
+            self.validate_route_arm_tasks(selected)
+        except ValueError as exc:
+            return False, str(exc)
         mode = str(payload.get("run_mode", "online"))
         motion_backend = str(payload.get("motion_backend", "unitree"))
         map_path = Path(str(payload.get("map", ""))).expanduser()
@@ -2097,8 +2825,14 @@ class WebGuiApp:
         if mode == "navigation" and not memory_route:
             return False, "Select at least one route point."
         if mode == "navigation":
-            selected = next(item for item in payload["task_profiles"] if item["id"] == payload["selected_task_id"])
-            if not hasattr(self, "points_file"):
+            points_file = self.navigation_points_file(payload, selected)
+            if points_file.is_file():
+                try:
+                    point_data = json.loads(points_file.read_text(encoding="utf-8"))
+                    available_points = set(point_data.get("points", {}))
+                except (OSError, ValueError) as exc:
+                    return False, f"无法读取任务点位：{exc}"
+            elif not hasattr(self, "points_file"):
                 available_points = {point["name"] for point in self.memory_points()}
             else:
                 available_points = {point["name"] for point in self.memory_points_for_task(selected["id"])}
@@ -2133,7 +2867,7 @@ class WebGuiApp:
             f"memory_route={normalize_memory_route(payload.get('memory_route', ''))}",
             f"gesture_route={gesture_route}",
             f"turn_route={turn_route}",
-            f"memory_points_file={self._task_points_file(getattr(self, 'workspace_root', Path('.')), selected)}",
+            f"memory_points_file={self.navigation_points_file(payload, selected)}",
             f"auto_start_route={str(bool(payload.get('auto_start_route', False)) and payload.get('motion_backend') != 'policy').lower()}",
             f"return_to_start={str(bool(payload.get('return_to_start', False))).lower()}",
         ]
@@ -2177,10 +2911,26 @@ class WebGuiApp:
 class RequestHandler(BaseHTTPRequestHandler):
     server_version = "H12NavWebGui/0.1"
 
+    def _arm_action_response(self, key, operation):
+        try:
+            result = operation()
+        except ArmActionError as exc:
+            self._send_json({"success": False, "message": str(exc)}, status=exc.status)
+        except OSError as exc:
+            self.app.logs.add("arm-actions", f"storage error: {exc}")
+            self._send_json({"success": False, "message": "手臂动作任务文件暂时不可用。"}, status=500)
+        else:
+            self._send_json({"success": True, key: result})
+
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path in ("/", "/index.html"):
             self._send_text(INDEX_HTML, "text/html; charset=utf-8")
+        elif parsed.path == "/api/arm_action_tasks":
+            self._arm_action_response("tasks", self.app.arm_action_store.list_tasks)
+        elif parsed.path.startswith("/api/arm_action_tasks/"):
+            action_id = parsed.path.removeprefix("/api/arm_action_tasks/")
+            self._arm_action_response("task", lambda: self.app.arm_action_store.get_task(action_id))
         elif parsed.path == "/api/config":
             self._send_json(self.app.default_config())
         elif parsed.path in ("/api/info", "/api/status/info"):
@@ -2189,7 +2939,17 @@ class RequestHandler(BaseHTTPRequestHandler):
         elif parsed.path == "/api/points":
             task_id = parse_qs(parsed.query).get("task_id", [None])[0]
             task_name = parse_qs(parsed.query).get("task_name", [""])[0]
-            self._send_json({"points": self.app.memory_points_for_task(task_id, task_name), "gestures": GESTURE_OPTIONS})
+            arm_tasks = []
+            arm_task_error = ""
+            if os.environ.get("H1_2_ROUTE_ARM_TASKS") == "1":
+                try:
+                    arm_tasks = [{"value": "arm_task:" + item["id"], "name": item["name"]}
+                                 for item in self.app.arm_action_store.list_tasks(route_only=True)]
+                except (ArmActionError, OSError) as exc:
+                    arm_task_error = f"手臂任务列表不可用：{exc}"
+            self._send_json({"points": self.app.memory_points_for_task(task_id, task_name),
+                             "gestures": GESTURE_OPTIONS, "arm_task_gestures": arm_tasks,
+                             "arm_task_error": arm_task_error})
         elif parsed.path == "/api/status":
             processes = self.app.processes.status()
             navigation = processes["navigation"]
@@ -2217,11 +2977,18 @@ class RequestHandler(BaseHTTPRequestHandler):
                     "localization": localization,
                     "policy_control": policy_control,
                     "processes": processes,
+                    "arm_teach": {
+                        "process": processes["arm_teaching"],
+                        "arm_task_execution_available": (not self.app.ui_only and os.environ.get("H1_2_ARM_TASK_EXECUTION") == "1"),
+                        "arm_sdk_publishers": self.app.ros.arm_sdk_publishers(),
+                        "action_recording": processes["arm_action_recording"],
+                    },
                     "camera": self.app.ros.camera_status(),
                     "vision": self.app.ros.vision_status(),
                     "runtime_profile": self.app.runtime_profile,
                     "pc4_profile": self.app.pc4_profile,
                     "heartbeat_ws_port": self.app.heartbeat_ws_port,
+                    "heartbeat_expired": self.app.heartbeat_expired,
                 }
             )
         elif parsed.path == "/api/camera/status":
@@ -2240,11 +3007,26 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"entries": self.app.logs.since(after)})
         elif parsed.path == "/assets/h1_2_status.png":
             self._send_file(self.app.workspace_root / "src" / "h1_2_nav_tools" / "assets" / "h1_2_status.png", "image/png")
+        elif parsed.path.startswith("/assets/arm_preview/"):
+            relative = parsed.path.removeprefix("/assets/arm_preview/")
+            content_type = ARM_PREVIEW_ASSETS.get(relative)
+            if content_type is None:
+                self.send_error(404)
+                return
+            try:
+                asset_root = Path(get_package_share_directory("h1_2_nav_tools")) / "assets" / "arm_preview"
+            except PackageNotFoundError:
+                self.send_error(404)
+                return
+            self._send_file(asset_root / relative, content_type)
         else:
             self.send_error(404)
 
     def do_POST(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/api/arm_action_tasks":
+            self._save_arm_action_task()
+            return
         payload = self._read_json()
         if not isinstance(payload, dict):
             self._send_json({"success": False, "message": "请求配置必须是对象。"})
@@ -2269,6 +3051,12 @@ class RequestHandler(BaseHTTPRequestHandler):
                 }
             )
             return
+        if self.app.processes.status()["arm_teaching"]["running"] and parsed.path in (
+            "/api/navigation/start", "/api/policy/start", "/api/route/start", "/api/gesture",
+            "/api/teaching_route/start", "/api/teaching_route/process/start", "/api/voice/start"
+        ):
+            self._send_json({"success": False, "message": "手臂示教持有 arm_sdk；请先退出示教并确认权重交还后再启动其他动作。"})
+            return
         if self.app.pc4_profile and parsed.path in (
             "/api/voice/start", "/api/voice/stop", "/api/vision/start", "/api/vision/stop",
             "/api/camera/reconnect", "/api/camera/start"
@@ -2276,13 +3064,19 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"success": False, "message": "PC4 第一阶段未启用相机、语音或视觉功能。"})
             return
         if getattr(self.app, "heartbeat_expired", False) and parsed.path in (
-            "/api/route/start", "/api/teaching_route/start", "/api/gesture"
+            "/api/route/start", "/api/teaching_route/start", "/api/gesture",
+            "/api/arm_teach/start", "/api/arm_teach/command",
+            "/api/arm_teach/action/create", "/api/arm_teach/action/step"
         ):
             self._send_json({"success": False, "message": "浏览器心跳曾超时，请显式重新启动导航后再控制机器人。"})
             return
         if parsed.path == "/api/config":
-            self.app.save_config(payload)
-            self._send_json({"success": True, "message": "config saved"})
+            try:
+                self.app.save_config(payload)
+            except ValueError as exc:
+                self._send_json({"success": False, "message": str(exc)})
+            else:
+                self._send_json({"success": True, "message": "config saved"})
         elif parsed.path == "/api/task/delete":
             self._send_json(
                 self.app.delete_task_points(
@@ -2292,7 +3086,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                 )
             )
         elif parsed.path == "/api/points/save":
-            self._send_json(self.app.save_task_point(payload.get("task_id", ""), payload.get("task_name", ""), payload.get("name", ""), payload.get("overwrite", False)))
+            with self.app.task_lock:
+                result = self.app.save_task_point(payload.get("task_id", ""), payload.get("task_name", ""), payload.get("name", ""), payload.get("overwrite", False))
+            self._send_json(result)
         elif parsed.path == "/api/navigation/start":
             self._send_json(self.app.start_navigation_task(payload))
         elif parsed.path == "/api/policy/start":
@@ -2395,7 +3191,46 @@ class RequestHandler(BaseHTTPRequestHandler):
         elif parsed.path == "/api/teaching_route/stop":
             self._send_json(self.app.ros.teaching_route_stop())
         elif parsed.path == "/api/gesture":
-            self._send_json(self.app.ros.execute_gesture(str(payload.get("name", ""))))
+            gesture_name = str(payload.get("name", ""))
+            if (gesture_name in ("grab_pull", "onnx_armhold")
+                    and self.app.processes.status().get("policy_bridge", {}).get("running")):
+                self._send_json({
+                    "success": False,
+                    "message": "ONNX 正在写全身 LowCmd。先撤权并停止 Policy，确认宇树运控接管后，再执行 arm_sdk 动作。",
+                })
+            else:
+                self._send_json(self.app.ros.execute_gesture(gesture_name))
+        elif parsed.path == "/api/arm_action_tasks/execute":
+            if os.environ.get("H1_2_ARM_TASK_EXECUTION") != "1":
+                self._send_json({"success": False, "message": "手臂任务执行功能未启用。"})
+            else:
+                self._send_json(self.app.processes.execute_arm_task(
+                    self.app.arm_action_store, payload,
+                    lambda: (not self.app.heartbeat_expired and
+                             self.app._heartbeat_age() <= self.app.heartbeat_timeout_sec),
+                    self.app.ros.check_hand_channels))
+        elif parsed.path == "/api/arm_teach/start":
+            self._send_json(self.app.processes.start_arm_teaching(self.app.ros.arm_sdk_publishers()))
+        elif parsed.path == "/api/arm_teach/command":
+            self._send_json(self.app.processes.command_arm_teaching(
+                payload.get("command"),
+                arm_sdk_publishers=self.app.ros.arm_sdk_publishers if payload.get("command") == "enable" else None,
+                confirm_exclusive=payload.get("confirm_exclusive") is True,
+                confirm_supported=payload.get("confirm_supported") is True,
+                expected_target=payload.get("expected_target"),
+            ))
+        elif parsed.path == "/api/arm_teach/stop":
+            self._send_json(self.app.processes.stop_arm_teaching())
+        elif parsed.path == "/api/arm_teach/action/create":
+            self._send_json(self.app.processes.create_arm_action(payload.get("name", "")))
+        elif parsed.path == "/api/arm_teach/action/step":
+            self._send_json(self.app.processes.record_arm_action_step(
+                payload.get("label", ""), payload.get("duration", 1.0), payload.get("hand", "open")
+            ))
+        elif parsed.path == "/api/arm_teach/action/undo":
+            self._send_json(self.app.processes.undo_arm_action_step())
+        elif parsed.path == "/api/arm_teach/action/finish":
+            self._send_json(self.app.processes.finish_arm_action())
         else:
             self.send_error(404)
 
@@ -2416,9 +3251,28 @@ class RequestHandler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             return {}
 
-    def _send_json(self, data):
+    def _save_arm_action_task(self):
+        if self.headers.get_content_type() != "application/json":
+            self._send_json({"success": False, "message": "任务数据必须为 JSON。"}, status=415)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if not 0 < length <= 64 * 1024:
+            status = 413 if length > 64 * 1024 else 400
+            self._send_json({"success": False, "message": "任务数据长度无效。"}, status=status)
+            return
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (ValueError, RecursionError):
+            self._send_json({"success": False, "message": "任务数据不是有效 JSON。"}, status=400)
+            return
+        self._arm_action_response("task", lambda: self.app.arm_action_store.save_task(payload))
+
+    def _send_json(self, data, status=200):
         body = json.dumps(data).encode("utf-8")
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -2430,6 +3284,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
@@ -2442,7 +3297,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "public, max-age=3600")
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
@@ -2909,6 +3764,63 @@ INDEX_HTML = r"""<!doctype html>
     .policy-summary-row.active { background: #f0f7ff; }
     .policy-summary-row.done .policy-summary-state { color: #16834a; }
     .policy-control-panel .policy-start-button { width: 100%; min-height: 40px; }
+    .arm-teach-panel .body { display: grid; gap: 10px; }
+    .arm-teach-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .arm-teach-confirm { display: grid; gap: 7px; padding: 9px; border: 1px solid var(--line); border-radius: 6px; background: #f8fafc; }
+    .arm-teach-confirm label { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 8px; align-items: start; margin: 0; line-height: 1.35; font-size: 12px; }
+    .arm-teach-joints { display: grid; gap: 4px; }
+    .arm-teach-joint { display: grid; grid-template-columns: minmax(0, 1fr) 56px 56px; align-items: center; gap: 6px; min-height: 34px; }
+    .arm-teach-joint-name { font-size: 12px; font-weight: 650; }
+    .arm-teach-joint .btn { min-height: 30px; padding: 3px 6px; }
+    .arm-teach-poses { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
+    .arm-teach-poses .btn { padding: 5px 3px; min-height: 34px; font-size: 12px; }
+    .arm-teach-poses .btn.active { border-color: #16834a; background: #effaf3; color: #166534; }
+    .arm-teach-values { display: grid; gap: 5px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; }
+    .arm-teach-value-row { display: grid; grid-template-columns: 54px minmax(0, 1fr); gap: 6px; font: 11px/1.45 var(--mono); }
+    .arm-teach-value-row strong { font: 600 11px/1.45 var(--sans); color: var(--muted); }
+    .arm-teach-values output { overflow-wrap: anywhere; }
+    .arm-teach-note { margin: 0; font-size: 12px; line-height: 1.4; color: var(--muted); }
+    #arm-preview-dialog { width: min(1200px, 96vw); max-width: none; max-height: 94vh; overflow: auto; border: 1px solid var(--line); border-radius: 10px; padding: 0; color: var(--text); }
+    #arm-preview-dialog::backdrop { background: rgba(15, 23, 42, .65); }
+    .arm-preview-head, .arm-preview-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px; }
+    .arm-preview-head { border-bottom: 1px solid var(--line); }
+    .arm-preview-head h2 { margin: 0; font-size: 18px; }
+    .arm-preview-task-name { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; }
+    .arm-preview-task-name input { width: min(320px, 100%); min-width: 0; }
+    .arm-preview-body { display: grid; grid-template-columns: minmax(260px, 300px) minmax(260px, 1fr) minmax(240px, 280px); min-height: 450px; max-height: 65vh; overflow: auto; }
+    #arm-preview-offline[hidden], #arm-preview-offline-footer[hidden] { display: none; }
+    #arm_teach_stop[hidden] { display: none; }
+    .arm-preview-column { padding: 16px; min-width: 0; }
+    .arm-preview-column + .arm-preview-column { border-left: 1px solid var(--line); }
+    .arm-preview-column h3 { margin: 0 0 12px; font-size: 15px; }
+    #arm-preview-model { width: 100%; height: 400px; background: #f4f7f9; }
+    .arm-preview-viewport { width: 100%; height: 100%; }
+    #arm-preview-points, #arm-preview-joints { display: grid; gap: 8px; }
+    #arm-preview-points { margin: 0; padding: 0; list-style: none; }
+    .arm-preview-point-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .arm-preview-point { display: grid; grid-template-columns: 26px 28px minmax(0, 1fr) 54px 26px 26px; align-items: center; gap: 4px; }
+    .arm-preview-point input { min-width: 0; width: 100%; }
+    .arm-preview-side { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+    .arm-preview-side select { flex: 1; min-width: 0; }
+    .arm-preview-hands { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 6px; }
+    .arm-preview-hands label { display: flex; align-items: center; gap: 4px; font-size: 12px; white-space: nowrap; }
+    .arm-preview-hands select { flex: 1; min-width: 0; width: 100%; padding: 4px; }
+    #arm-preview-tasks { display: grid; gap: 6px; margin-top: 10px; }
+    .arm-preview-point.drag-over { outline: 2px solid #2563eb; background: #eff6ff; }
+    .arm-preview-select[aria-current="true"] { background: #dbeafe; border-color: #2563eb; color: #1d4ed8; }
+    .arm-preview-joint { display: grid; grid-template-columns: minmax(0, 1fr) 32px 56px 32px; align-items: center; gap: 4px; }
+    .arm-preview-joint output { text-align: center; }
+    .arm-preview-joint button, .arm-preview-point button { min-width: 0; padding: 4px; }
+    #arm-preview-status { min-height: 20px; margin: 0; color: var(--text); font-weight: 650; }
+    .arm-preview-sync { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 18px; border-top: 1px solid var(--line); }
+    .arm-preview-sync label { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 12px; }
+    #arm-preview-sync-mode { font-size: 12px; font-weight: 650; }
+    .arm-preview-foot { border-top: 1px solid var(--line); }
+    @media (max-width: 850px) { .arm-preview-body { grid-template-columns: 1fr; } .arm-preview-column + .arm-preview-column { border-left: 0; border-top: 1px solid var(--line); } #arm-preview-model { height: 340px; min-height: 340px; } }
+    .arm-action-create, .arm-action-step { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; align-items: end; }
+    .arm-action-step { grid-template-columns: minmax(0, 1fr) 82px 90px auto; }
+    .arm-action-create input, .arm-action-step input, .arm-action-step select { min-width: 0; height: 34px; padding: 5px 7px; border: 1px solid var(--line); border-radius: 5px; background: white; }
+    .arm-action-steps { display: grid; gap: 4px; margin: 0; padding-left: 22px; font-size: 12px; }
     .policy-wizard-section-title { margin: 2px 0 -2px; font-size: 13px; font-weight: 750; }
     .control-grid .btn:hover { background: #dbeafe; border-color: #93c5fd; }
     .control-grid .btn:disabled { background: #f3f7fd; border-color: #d7e3f4; color: #7890b4; }
@@ -3008,6 +3920,7 @@ INDEX_HTML = r"""<!doctype html>
       .policy-wizard-preflight { padding: 10px; }
       .policy-wizard-step { grid-template-columns: 22px minmax(0, 1fr); }
       .policy-step-state { grid-column: 2; text-align: left; }
+      .arm-teach-joint { grid-template-columns: minmax(0, 1fr) 52px 52px; }
     }
   </style>
 </head>
@@ -3037,7 +3950,7 @@ INDEX_HTML = r"""<!doctype html>
           <div class="body stack advanced-config">
             <div class="setup-grid">
               <div><label>Run Mode</label><select id="run_mode" onchange="onModeChanged()"><option value="online">在线建图导航</option><option value="navigation">离线地图导航</option></select></div>
-              <div><label>运动后端</label><select id="motion_backend"><option value="unitree">Unitree</option><option value="policy">ONNX Policy</option></select><small id="motion_backend_hint" class="policy-note" hidden>选择仅修改配置；启动与准备请用顶部“启动 ONNX 模式”。</small></div>
+              <div><label>运动后端</label><select id="motion_backend" onchange="renderRoute()"><option value="unitree">Unitree</option><option value="policy">ONNX Policy</option></select><small id="motion_backend_hint" class="policy-note" hidden>选择仅修改配置；启动与准备请用顶部“启动 ONNX 模式”。</small></div>
               <label class="check"><input id="enable_remote_velocity" type="checkbox"> ONNX 与遥控器速度共存（摇杆优先，回中后恢复导航）</label>
               <div><label>RViz Mode</label><select id="rviz_mode"><option value="auto">跟随 Run Mode</option><option value="online">在线 RViz</option><option value="offline">离线 RViz</option></select></div>
               <div><label>Map YAML</label><input id="map"></div>
@@ -3101,7 +4014,10 @@ INDEX_HTML = r"""<!doctype html>
             <button class="btn soft" onclick="saveSnapshot('save_map')">保存 2D 地图</button>
             <button class="btn soft" onclick="saveSnapshot('save_pcd_map')">保存 3D 点云</button>
             <button class="btn primary" onclick="gesture('wave_hand')">测试挥手</button>
+            <button class="btn primary" onclick="gesture('onnx_armhold')">ONNX 举手</button>
+            <button class="btn" onclick="gesture('onnx_arm_release')">放下手臂</button>
             <button id="shake_hand_button" class="btn primary" onclick="toggleShakeHand()">出手 / 收手</button>
+            <button class="btn primary" onclick="gesture('grab_pull', this)" title="右臂前伸 → 张开右手 → 握合 → 收臂">右手抓握并收回</button>
             <button id="native_rviz_open_button" class="btn primary" onclick="openNativeRviz()">打开原生 RViz</button>
             <button id="native_rviz_close_button" class="btn primary" onclick="closeNativeRviz()">关闭 RViz</button>
             <button id="native_rviz_restart_button" class="btn primary" onclick="postAction('/api/rviz/restart', true)">重启 RViz</button>
@@ -3119,6 +4035,15 @@ INDEX_HTML = r"""<!doctype html>
               <div id="policy_overview_cruise" class="policy-summary-row"><span class="policy-summary-label">4. 巡航任务</span><span id="policy_overview_cruise_state" class="policy-summary-state">未开始</span></div>
             </div>
             <p class="policy-note">ONNX 就绪不会自动开始巡航；路线需在任务区单独启动。</p>
+          </div>
+        </section>
+        <section class="panel arm-teach-panel" id="arm_teach_panel">
+          <div class="panel-head"><span>手臂动作</span><span id="arm_teach_badge" class="pill">未运行</span></div>
+          <div class="body">
+            <button id="arm-preview-open" class="btn primary" type="button">＋ 新建任务</button>
+            <div id="arm-preview-tasks" aria-label="已保存的动作任务"></div>
+            <button id="arm_teach_stop" class="btn danger" type="button" onclick="stopArmTeach()" hidden disabled>交还手臂控制</button>
+
           </div>
         </section>
         <section class="panel">
@@ -3233,8 +4158,27 @@ INDEX_HTML = r"""<!doctype html>
     </footer>
   </div>
 
+  <dialog id="arm-preview-dialog" aria-labelledby="arm-preview-title">
+    <div class="arm-preview-head"><h2 id="arm-preview-title">新建动作任务</h2><label class="arm-preview-task-name"><span>任务名称</span><input id="arm-preview-task-name" maxlength="40" placeholder="请输入任务名称"></label><button id="arm-preview-close" class="btn" type="button" aria-label="关闭">关闭</button></div>
+    <div id="arm-preview-offline" class="arm-preview-body">
+      <section class="arm-preview-column"><h3>点位与到达时间（秒）</h3><ol id="arm-preview-points"></ol><div class="arm-preview-point-actions"><button id="arm-preview-update-point" class="btn" type="button" disabled>更新选中点</button><button id="arm-preview-delete-point" class="btn" type="button" disabled>删除选中点</button></div></section>
+      <section class="arm-preview-column"><h3>3D 姿态</h3><div id="arm-preview-model"></div></section>
+      <section class="arm-preview-column"><h3>关节调整</h3><label class="arm-preview-side"><span>示教手臂</span><select id="arm-preview-side"><option value="right">右臂</option><option value="left">左臂</option></select></label><div id="arm-preview-joints"></div><button id="arm-preview-record" class="btn primary" type="button" disabled>记录姿势</button></section>
+    </div>
+    <div id="arm-preview-sync" class="arm-preview-sync">
+      <span id="arm-preview-sync-mode">离线编辑</span>
+      <label><input id="arm-preview-confirm-exclusive" type="checkbox"><span>已确认 arm_sdk 独占</span></label>
+      <label><input id="arm-preview-confirm-supported" type="checkbox"><span>手臂已支撑且范围安全</span></label>
+      <button id="arm-preview-sync-read" class="btn" type="button">读取实机</button>
+      <button id="arm-preview-sync-enable" class="btn danger" type="button" disabled>启用点动</button>
+      <button id="arm-preview-sync-follow" class="btn" type="button" hidden>跟随实机</button>
+    </div>
+    <div id="arm-preview-offline-footer" class="arm-preview-foot"><span id="arm-preview-foot-note">仅预览躯干与当前手臂，不执行真机动作</span><button id="arm-preview-play" class="btn" type="button">播放预览</button><button id="arm-preview-stop" class="btn" type="button">停止预览</button><button id="arm-preview-save" class="btn primary" type="button">保存任务</button><button id="arm-preview-execute" class="btn danger" type="button" disabled>真机执行</button><button id="arm-preview-execute-point" class="btn danger" type="button" disabled>到此点</button><button id="arm-preview-cancel-execution" class="btn danger" type="button" hidden>停止实机任务</button><p id="arm-preview-status" role="status" aria-live="polite">模型尚未加载</p><output id="arm-preview-execution-status" role="status"></output></div>
+  </dialog>
+  <script type="module" src="/assets/arm_preview/editor.js?v=20261222a"></script>
   <script>
     let points = [];
+    let armTaskGestures = [];
     let taskProfiles = [];
     let selectedTaskId = "";
     let baseConfig = {};
@@ -3249,6 +4193,7 @@ INDEX_HTML = r"""<!doctype html>
     let logsAutoFollow = true;
     let logsSelecting = false;
     let logsPollInFlight = false;
+    let armTeachRequestInFlight = false;
     const MAX_LOG_TEXT_LENGTH = 200000;
     let startGesture = "";
     let startTurn = "";
@@ -3303,10 +4248,11 @@ INDEX_HTML = r"""<!doctype html>
     async function loadConfig() {
       const config = await api("/api/config");
       baseConfig = config;
-      await connectHeartbeat(config.heartbeat_ws_port);
+      if (config.ui_only !== true) await connectHeartbeat(config.heartbeat_ws_port);
       taskProfiles = structuredClone(config.task_profiles);
       selectedTaskId = config.selected_task_id;
       revision = savedRevision = 0;
+      document.body.dataset.uiOnly = config.ui_only === true ? "true" : "false";
       document.body.classList.toggle("ui-only", config.ui_only === true);
       const pc4Profile = config.pc4_profile === true;
       $("native_rviz_button").hidden = false;
@@ -3533,8 +4479,11 @@ INDEX_HTML = r"""<!doctype html>
       }
       if (requestSeq !== pointsRequestSeq || taskId !== selectedTaskId) return;
       points = data.points || [];
+      armTaskGestures = data.arm_task_gestures || [];
+      if (data.arm_task_error) showError(new Error(data.arm_task_error));
       renderRoute();
     }
+    $("arm-preview-dialog").addEventListener("close", () => { loadPoints().catch(showError); });
     async function saveCurrentPoint() {
       const name = $("point_name").value.trim();
       if (!name) { showError(new Error("请输入点位名称。")); return; }
@@ -3570,7 +4519,17 @@ INDEX_HTML = r"""<!doctype html>
         cells[1].append(name);
         const action = document.createElement("select"); action.setAttribute("aria-label", `${point.name} 到达后动作`);
         const options = [["", "无动作"], ["wave_hand", "挥手"], ["shake_hand", "出手"]];
-        if (step?.gesture && !options.some(([value]) => value === step.gesture)) options.push([step.gesture, step.gesture]);
+        if (point.name !== "START" && $("motion_backend").value === "unitree") {
+          options.push(["grab_pull", "右手抓握并收回"]);
+          options.push(...armTaskGestures.map(item => [item.value, item.name]));
+        }
+        if (step?.gesture && !options.some(([value]) => value === step.gesture)) {
+          const item = armTaskGestures.find(entry => entry.value === step.gesture);
+          const label = step.gesture.startsWith("arm_task:")
+            ? (item ? `${item.name}（当前后端不可用）` : `手臂任务不可用：${step.gesture.slice(9)}`)
+            : step.gesture;
+          options.push([step.gesture, label]);
+        }
         action.replaceChildren(...options.map(([value,label]) => new Option(label, value)));
         action.value = point.name === "START" ? startGesture : (step?.gesture || "");
         action.disabled = false;
@@ -3691,7 +4650,7 @@ INDEX_HTML = r"""<!doctype html>
         !loaded && navigation.external && taskMatchesLoaded() ? "已连接当前终端导航，可将所选任务提交到此实例。" :
         !loaded || !navigation.running ? "尚未加载任务。选择导航模式，点击“启动当前模式”加载当前任务。" :
         taskMatchesLoaded() ? `已加载：${loaded.name} · ${latestStatus.localization?.ready ? "定位就绪，可开始巡航" : "等待定位稳定"}` :
-        `已加载：${loaded.name}；当前编排尚未加载。请停止全部，再启动当前模式以加载所选任务。`;
+        `巡航已加载：${loaded.name}。开始所选任务的巡航前，请重新启动导航加载当前编排。`;
       $("loaded_task_hint").textContent = hint;
       $("start_route_button").title = hint;
       if (latestStatus.localization?.ready || !connected) {
@@ -3907,14 +4866,45 @@ INDEX_HTML = r"""<!doctype html>
       refreshStatus();
     }
 
-    async function gesture(name) {
-      const result = await api("/api/gesture", { method: "POST", body: JSON.stringify({ name }) });
-      appendLog("gesture", formatGestureResult(name, result));
+    async function gesture(name, button) {
+      if (button) button.disabled = true;
+      try {
+        const result = await api("/api/gesture", { method: "POST", body: JSON.stringify({ name }) });
+        appendLog("gesture", formatGestureResult(name, result));
+        if (!result.success) showResult(result);
+      } catch (error) { showError(error); }
+      finally { if (button) button.disabled = false; }
     }
 
     function formatGestureResult(name, result) {
       const sdkRet = Object.prototype.hasOwnProperty.call(result, "sdk_ret") ? ` sdk_ret=${result.sdk_ret}` : "";
       return `${name}: ${result.success ? "ok" : "failed"} ${result.message || ""}${sdkRet}`;
+    }
+
+    function updateArmTeachControls() {
+      const process = latestStatus.arm_teach?.process;
+      if (!process || typeof process.running !== "boolean") return;
+      const running = process.running;
+      const enabled = process.state?.enabled === true || process.enabled === true;
+      const badge = $("arm_teach_badge");
+      badge.textContent = !running ? "未运行" : enabled ? "点动已启用" : "只读";
+      badge.className = "pill " + (!running ? "" : enabled ? "warn" : "ok");
+      const stop = $("arm_teach_stop");
+      stop.hidden = !running;
+      stop.disabled = !running || armTeachRequestInFlight || baseConfig.ui_only === true;
+    }
+
+    async function stopArmTeach() {
+      if (armTeachRequestInFlight) return;
+      armTeachRequestInFlight = true;
+      updateArmTeachControls();
+      try {
+        const result = await api("/api/arm_teach/stop", {method: "POST", body: JSON.stringify({})});
+        appendLog("arm-teach", result.message || JSON.stringify(result));
+        if (!result.success) showResult(result);
+        await refreshStatus();
+      } catch (error) { showError(error); }
+      finally { armTeachRequestInFlight = false; updateArmTeachControls(); }
     }
 
     async function toggleShakeHand() {
@@ -3946,6 +4936,7 @@ INDEX_HTML = r"""<!doctype html>
       try { data = await api("/api/status"); connected = true; }
       catch (error) { connected = false; updateTaskReadiness(); showError(error); statusRefreshInFlight = false; return; }
       latestStatus = data;
+      updateArmTeachControls();
       updatePolicyControls();
       const route = data.route || {};
       const teachingRoute = data.teaching_route || {};
@@ -4282,11 +5273,14 @@ def main():
     if not args.ui_only and not ROS_CUSTOM_MESSAGES_AVAILABLE:
         parser.error("缺少 ROS 自定义消息包，请先 source 工作区 install；仅预览界面可使用 --ui-only。")
 
-    try:
-        from h1_2_nav_tools.heartbeat_transport import HeartbeatWebSocketServer
-    except ImportError as exc:
-        print(f"WebSocket heartbeat dependency unavailable; refusing to start Web GUI: {exc}", file=sys.stderr, flush=True)
-        return 1
+    heartbeat_server_type = None
+    if not args.ui_only:
+        try:
+            from h1_2_nav_tools.heartbeat_transport import HeartbeatWebSocketServer
+            heartbeat_server_type = HeartbeatWebSocketServer
+        except ImportError as exc:
+            print(f"WebSocket heartbeat dependency unavailable; refusing to start Web GUI: {exc}", file=sys.stderr, flush=True)
+            return 1
 
     workspace_root = find_workspace_root()
     instance_lock = None
@@ -4303,12 +5297,12 @@ def main():
     server, actual_port = bind_http_server(args.host, args.port, RequestHandler, args.port_tries)
     app = WebGuiApp(workspace_root, ui_only=args.ui_only)
     app.http_port = actual_port
-    app.heartbeat_ws_port = actual_port + 1
+    app.heartbeat_ws_port = actual_port + 1 if heartbeat_server_type is not None else 0
     server.app = app
-    heartbeat_server = HeartbeatWebSocketServer(
+    heartbeat_server = heartbeat_server_type(
         args.host, app.heartbeat_ws_port, actual_port, app,
         logger=lambda message: app.logs.add("web", message),
-    )
+    ) if heartbeat_server_type is not None else None
 
     stopping = threading.Event()
 
@@ -4323,13 +5317,18 @@ def main():
 
     url = f"http://{args.host}:{actual_port}"
     print(f"H1-2 web GUI: {url}", flush=True)
-    print(f"H1-2 browser heartbeat WebSocket: {args.host}:{app.heartbeat_ws_port}", flush=True)
+    if heartbeat_server is not None:
+        print(f"H1-2 browser heartbeat WebSocket: {args.host}:{app.heartbeat_ws_port}", flush=True)
+    else:
+        print("UI-only preview: WebSocket heartbeat is disabled and all process controls are blocked.", flush=True)
     print("Press Ctrl-C to stop the web GUI server.", flush=True)
     try:
-        heartbeat_server.start()
+        if heartbeat_server is not None:
+            heartbeat_server.start()
         server.serve_forever()
     finally:
-        heartbeat_server.shutdown()
+        if heartbeat_server is not None:
+            heartbeat_server.shutdown()
         app.shutdown()
         server.server_close()
         if instance_lock is not None:

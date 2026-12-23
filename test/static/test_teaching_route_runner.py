@@ -67,19 +67,19 @@ def test_teaching_route_runner_loads_path_events_and_splits_by_memory_points():
     assert "trigger_radius" in source
     assert events["events"][0]["point"] == "A"
     assert events["events"][0]["gesture"] == "wave_hand"
-    assert events["events"][0]["voice_code"] == 52
+    assert all("voice_code" not in event for event in events["events"])
 
 
-def test_teaching_route_runner_executes_stop_gesture_and_voice_at_events():
+def test_teaching_route_runner_executes_stop_and_gesture_without_legacy_voice_at_events():
     source = read(RUNNER)
 
     assert "ExecuteGesture" in source
     assert 'self.declare_parameter("gesture_service_name", "/h1_2_loco/execute_gesture")' in source
-    assert 'self.declare_parameter("voice_feedback_topic", "/h1_2/voice_feedback")' in source
+    assert "voice_feedback_topic" not in source + read(LAUNCH)
     assert 'self.declare_parameter("stop_cmd_topic", "/cmd_vel")' in source
     assert "publish_stop_command" in source
-    assert "publish_voice_code" in source
-    assert "self.voice_pub.publish" in source
+    assert "voice_code" not in source
+    assert "self.voice_pub.publish" not in source
     assert "self.gesture_client.call_async" in source
     assert 'self.state = "gesturing"' in source
 

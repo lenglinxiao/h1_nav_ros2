@@ -3,6 +3,7 @@
 
 #include <fstream>
 #include <map>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -32,10 +33,13 @@ public:
     auto it = values_.find(key);
     if (it == values_.end()) return default_value;
     try {
-      return std::stod(it->second);
+      size_t used;
+      const double value = std::stod(it->second, &used);
+      if (used == it->second.size()) return value;
     } catch (...) {
-      return default_value;
+      // 非法值交给加载器统一拒绝。
     }
+    return std::numeric_limits<double>::quiet_NaN();
   }
 
   std::vector<double> get_double_array(const std::string& key) const {
@@ -131,12 +135,13 @@ private:
     std::string token;
     while (std::getline(stream, token, ',')) {
       token = trim(token);
-      if (!token.empty()) {
-        try {
-          result.push_back(std::stod(token));
-        } catch (...) {
-          // 忽略无效值
-        }
+      try {
+        size_t used;
+        const double value = std::stod(token, &used);
+        if (used != token.size() || !std::isfinite(value)) return {};
+        result.push_back(value);
+      } catch (...) {
+        return {};
       }
     }
     return result;
@@ -148,11 +153,13 @@ private:
 // 配置加载器
 struct GrabPullConfig {
   TrajectoryConfig trajectory_config;
-  std::map<std::string, ArmPose> poses;
-  std::vector<MotionSegment> motion_sequence;
+  ArmPose ready{};
+  bool left_stop = false;
 
   // 加载配置文件
-  static bool load_from_file(const std::string& file_path, GrabPullConfig& config, std::string& error) {
+  static bool load_from_file(const std::string& file_path, GrabPullConfig& config,
+                             std::string& error, bool require_reach = true,
+                             bool left_stop = false) {
     std::ifstream file(file_path);
     if (!file.is_open()) {
       error = "Failed to open config file: " + file_path;
@@ -174,104 +181,95 @@ struct GrabPullConfig {
     // 加载速度限制
     config.trajectory_config.max_joint_velocity = parser.get_double("limits.max_joint_velocity", 0.5);
 
-    // 加载增益
-    auto right_kp = parser.get_double_array("right_arm_gains.kp");
-    auto right_kd = parser.get_double_array("right_arm_gains.kd");
-    auto right_tau = parser.get_double_array("right_arm_gains.tau_ff");
-
-    if (right_kp.size() == kArmJoints && right_kd.size() == kArmJoints) {
-      for (int i = 0; i < kArmJoints; ++i) {
-        config.trajectory_config.right_arm_gains[i].kp = right_kp[i];
-        config.trajectory_config.right_arm_gains[i].kd = right_kd[i];
-        config.trajectory_config.right_arm_gains[i].tau_ff = (right_tau.size() == kArmJoints) ? right_tau[i] : 0.0;
+    auto& trajectory = config.trajectory_config;
+    for (double value : {trajectory.control_period, trajectory.takeover_duration,
+                         trajectory.handback_duration, trajectory.abort_handback_duration,
+                         trajectory.max_joint_velocity}) {
+      if (!std::isfinite(value) || value <= 0.0) {
+        error = "Timing and velocity must be positive and finite";
+        return false;
       }
     }
 
-    auto left_kp = parser.get_double_array("left_arm_gains.kp");
-    auto left_kd = parser.get_double_array("left_arm_gains.kd");
-    auto left_tau = parser.get_double_array("left_arm_gains.tau_ff");
-
-    if (left_kp.size() == kArmJoints && left_kd.size() == kArmJoints) {
-      for (int i = 0; i < kArmJoints; ++i) {
-        config.trajectory_config.left_arm_gains[i].kp = left_kp[i];
-        config.trajectory_config.left_arm_gains[i].kd = left_kd[i];
-        config.trajectory_config.left_arm_gains[i].tau_ff = (left_tau.size() == kArmJoints) ? left_tau[i] : 0.0;
+    auto load_gains = [&](const std::string& prefix, auto& gains) {
+      for (const std::string field : {"kp", "kd", "tau_ff"}) {
+        const auto key = prefix + "." + field;
+        if (!parser.has(key)) continue;
+        const auto values = parser.get_double_array(key);
+        if (values.size() != gains.size()) {
+          error = "Expected seven finite values for " + key;
+          return false;
+        }
+        for (size_t i = 0; i < gains.size(); ++i) {
+          if (field == "kp") gains[i].kp = values[i];
+          else if (field == "kd") gains[i].kd = values[i];
+          else gains[i].tau_ff = values[i];
+        }
       }
-    }
+      return true;
+    };
+    if (!load_gains("right_arm_gains", trajectory.right_arm_gains) ||
+        !load_gains("left_arm_gains", trajectory.left_arm_gains)) return false;
 
-    config.trajectory_config.waist_gains.kp = parser.get_double("waist_gains.kp", 200.0);
-    config.trajectory_config.waist_gains.kd = parser.get_double("waist_gains.kd", 2.0);
-    config.trajectory_config.waist_gains.tau_ff = parser.get_double("waist_gains.tau_ff", 0.0);
-
-    // 加载姿势
-    for (const std::string& pose_name : {"chest", "ready", "pull_back"}) {
-      std::string key = "poses." + pose_name + ".joints";
-      auto joints = parser.get_double_array(key);
-      if (joints.size() == kArmJoints) {
-        ArmPose pose;
-        std::copy(joints.begin(), joints.end(), pose.begin());
-        config.poses[pose_name] = pose;
-      }
-    }
-
-    // 验证必需的姿势
-    if (config.poses.find("chest") == config.poses.end() ||
-        config.poses.find("ready") == config.poses.end() ||
-        config.poses.find("pull_back") == config.poses.end()) {
-      error = "Missing required poses (chest, ready, pull_back)";
+    auto& waist = trajectory.waist_gains;
+    waist.kp = parser.get_double("waist_gains.kp", 200.0);
+    waist.kd = parser.get_double("waist_gains.kd", 2.0);
+    waist.tau_ff = parser.get_double("waist_gains.tau_ff", 0.0);
+    if (!std::isfinite(waist.kp) || !std::isfinite(waist.kd) || !std::isfinite(waist.tau_ff)) {
+      error = "Expected finite waist gains";
       return false;
     }
 
-    // 加载动作序列（这里需要手动解析，因为是数组）
-    // 简化实现：硬编码默认序列
-    config.motion_sequence = create_default_sequence(config.poses);
-
+    // 点动、举臂和已保存的手臂任务只复用轨迹参数。
+    if (!require_reach) return true;
+    if (trajectory.control_period < 0.001 || trajectory.control_period > 0.05 ||
+        trajectory.takeover_duration > 2.0 || trajectory.handback_duration > 2.0 ||
+        trajectory.abort_handback_duration > 2.0) {
+      error = "Control period or handover duration outside supported range";
+      return false;
+    }
+    const std::string key = left_stop ? "poses.left_stop.joints" : "poses.ready.joints";
+    const auto joints = parser.get_double_array(key);
+    if (joints.size() != kArmJoints) {
+      error = key + " must contain seven finite joint angles";
+      return false;
+    }
+    if (joints == parser.get_double_array("poses.chest.joints") ||
+        joints == std::vector<double>{-0.20, -0.23, 0.90, -0.55, 0.0, 0.0, 0.0}) {
+      error = "poses.ready.joints still uses the chest pose";
+      return false;
+    }
+    const auto& limits = left_stop ? trajectory.left_limits : trajectory.limits;
+    for (size_t i = 0; i < joints.size(); ++i) {
+      if (joints[i] < limits.lower[i] || joints[i] > limits.upper[i]) {
+        error = key + " outside arm limits at index " + std::to_string(i);
+        return false;
+      }
+    }
+    config.left_stop = left_stop;
+    std::copy(joints.begin(), joints.end(), config.ready.begin());
     return true;
   }
 
-  static std::vector<MotionSegment> create_default_sequence(const std::map<std::string, ArmPose>& poses) {
-    std::vector<MotionSegment> sequence;
-
-    MotionSegment seg1;
-    seg1.target_pose = poses.at("chest");
-    seg1.nominal_duration = 1.0;
-    seg1.hand_shape = HandShape::Open;
-    sequence.push_back(seg1);
-
-    MotionSegment seg2;
-    seg2.target_pose = poses.at("ready");
-    seg2.nominal_duration = 1.0;
-    seg2.hand_shape = HandShape::Open;
-    sequence.push_back(seg2);
-
-    MotionSegment seg3;
-    seg3.target_pose = poses.at("ready");
-    seg3.nominal_duration = 0.3;
-    seg3.hand_shape = HandShape::Open;
-    sequence.push_back(seg3);
-
-    MotionSegment seg4;
-    seg4.target_pose = poses.at("ready");
-    seg4.nominal_duration = 0.4;
-    seg4.hand_shape = HandShape::Fist;
-    sequence.push_back(seg4);
-
-    MotionSegment seg5;
-    seg5.target_pose = poses.at("pull_back");
-    seg5.nominal_duration = 0.8;
-    seg5.hand_shape = HandShape::Fist;
-    sequence.push_back(seg5);
-
-    MotionSegment seg6;
-    seg6.target_pose = poses.at("pull_back");
-    seg6.nominal_duration = 0.2;
-    seg6.hand_shape = HandShape::Open;
-    sequence.push_back(seg6);
-
-    // 收回到起始姿势（这里需要在运行时获取）
-    // seg7 将在播放时动态设置为initial pose
-
-    return sequence;
+  std::vector<MotionSegment> motion_sequence(const ArmPose& initial) const {
+    auto segment = [](const ArmPose& target, double seconds, HandShape hand) {
+      MotionSegment result;
+      result.target_pose = target;
+      result.nominal_duration = seconds;
+      result.hand_shape = hand;
+      return result;
+    };
+    if (left_stop) {
+      return {segment(ready, 1.5, HandShape::None),
+              segment(ready, 1.7, HandShape::Open),
+              segment(ready, 2.0, HandShape::Fist),
+              segment(ready, 2.0, HandShape::Initial),
+              segment(initial, 1.5, HandShape::Initial)};
+    }
+    return {segment(ready, 1.5, HandShape::None),
+            segment(ready, 1.7, HandShape::Open),
+            segment(ready, 2.0, HandShape::Fist),
+            segment(initial, 1.5, HandShape::Fist)};
   }
 };
 

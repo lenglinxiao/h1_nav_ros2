@@ -1,0 +1,5 @@
+# Dex5 hands on PC4. Only these two USB IDs are opened to the service user.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="27db", ATTR{idProduct}=="1010", OWNER="@USER@", GROUP="@USER@", MODE="0660"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="27db", ATTR{idProduct}=="1011", OWNER="@USER@", GROUP="@USER@", MODE="0660"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="27db", ATTRS{idProduct}=="1010", OWNER="@USER@", GROUP="@USER@", MODE="0660"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="27db", ATTRS{idProduct}=="1011", OWNER="@USER@", GROUP="@USER@", MODE="0660"

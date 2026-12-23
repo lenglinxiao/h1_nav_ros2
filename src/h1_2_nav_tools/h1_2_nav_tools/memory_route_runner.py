@@ -1,5 +1,6 @@
 import json
 import math
+import re
 from pathlib import Path
 
 import rclpy
@@ -115,6 +116,7 @@ class MemoryRouteRunner(Node):
         self.active_goal_handle = None
         self.active_spin_goal_handle = None
         self.active_gesture_future = None
+        self.custom_gesture_unresolved = False
         self.pending_gestures = []
         self.pending_gestures = []
         self.state = "idle"
@@ -142,6 +144,10 @@ class MemoryRouteRunner(Node):
 
     def start_callback(self, request, response):
         del request
+        if self.custom_gesture_unresolved:
+            response.success = False
+            response.message = "Previous arm task has no confirmed terminal result; route restart is blocked."
+            return response
         if self.state in ("running", "waiting", "retrying", "gesturing", "turning", "stopping"):
             response.success = False
             response.message = f"Route is already active: {self.state}"
@@ -191,13 +197,16 @@ class MemoryRouteRunner(Node):
             return response
 
         self.stop_requested = False
+        first_gestures = self.gesture_route.get(self.route_names[0], "").split("+")
+        first_has_arm_task = any(gesture.strip().startswith("arm_task:") for gesture in first_gestures)
         self.current_index = (
             1 if self.start_at_first_route_point and not self.return_to_start
-            and len(self.route_names) > 1 else 0
+            and len(self.route_names) > 1 and not first_has_arm_task else 0
         )
         self.returning_to_start = self.return_to_start
         self.retry_count = 0
-        self.active_gesture_future = None
+        if not self.custom_gesture_unresolved:
+            self.active_gesture_future = None
         self.pending_gestures = []
         self.state = "running"
         self.last_message = "Route started."
@@ -210,7 +219,8 @@ class MemoryRouteRunner(Node):
         del request
         self.stop_requested = True
         self.cancel_pending_timer()
-        self.active_gesture_future = None
+        if not self.custom_gesture_unresolved:
+            self.active_gesture_future = None
         canceled_action = False
         if self.active_goal_handle is not None:
             self.state = "stopping"
@@ -222,6 +232,12 @@ class MemoryRouteRunner(Node):
             self.active_spin_goal_handle.cancel_goal_async()
             self.active_spin_goal_handle = None
             canceled_action = True
+        if self.custom_gesture_unresolved:
+            self.state = "blocked"
+            self.last_message += " Route stop requested; arm task outcome remains unknown; restart is blocked."
+            response.success = True
+            response.message = self.last_message
+            return response
         if not canceled_action:
             self.state = "idle"
         self.current_goal = ""
@@ -387,7 +403,9 @@ class MemoryRouteRunner(Node):
             self.get_logger().error(self.last_message)
             return False
         self.frame_id = data.get("frame_id", "map")
-        if self.frame_id != self.required_tf_target_frame:
+        if self.frame_id in {"map", "camera_init"} and self.required_tf_target_frame in {"map", "camera_init"}:
+            self.frame_id = self.required_tf_target_frame
+        elif self.frame_id != self.required_tf_target_frame:
             self.state = "blocked"
             self.last_message = (
                 f"Memory points use frame_id={self.frame_id}, but the active navigation "
@@ -507,12 +525,19 @@ class MemoryRouteRunner(Node):
             self.current_goal = ""
             self.last_message = "Route stopped."
             return
+        gesture = gesture.strip()
+        custom = gesture == "grab_pull" or gesture.startswith("arm_task")
+        if gesture.startswith("arm_task") and not re.fullmatch(r"arm_task:[0-9a-f]{32}", gesture):
+            self.fail_custom_gesture(goal_name, f"Invalid arm task reference: {gesture}")
+            return
         if not self.gesture_client.service_is_ready():
+            if custom:
+                self.fail_custom_gesture(goal_name, "Arm task service unavailable")
+                return
             self.get_logger().warn(f"Gesture service is not ready; skipping gesture {gesture} at {goal_name}.")
             self.finish_goal_arrival(f"Reached {goal_name}; gesture service unavailable; continuing.")
             return
 
-        gesture = gesture.strip()
         if not gesture:
             self.finish_goal_arrival(f"Reached {goal_name}. Waiting before next goal.")
             return
@@ -521,20 +546,30 @@ class MemoryRouteRunner(Node):
         self.state = "gesturing"
         self.last_message = f"Reached {goal_name}. Executing gesture: {gesture}"
         self.get_logger().info(self.last_message)
-        future = self.gesture_client.call_async(request)
+        if custom:
+            self.custom_gesture_unresolved = True
+        try:
+            future = self.gesture_client.call_async(request)
+        except Exception as exc:
+            if custom:
+                self.fail_custom_gesture(goal_name, f"Arm task request failed with unknown outcome: {exc}")
+                return
+            raise
         self.active_gesture_future = future
         future.add_done_callback(lambda done: self.gesture_result_callback(done, goal_name, gesture))
         self.schedule_timer(
-            self.gesture_timeout_sec,
+            max(self.gesture_timeout_sec, 26.0 if gesture == "grab_pull" else 80.0) if custom else self.gesture_timeout_sec,
             lambda: self.gesture_timeout_callback(future, goal_name, gesture),
         )
 
     def gesture_result_callback(self, future, goal_name, gesture):
         if future is not self.active_gesture_future:
             return
+        custom = gesture == "grab_pull" or gesture.startswith("arm_task")
+        was_blocked = custom and (self.state == "blocked" or self.stop_requested)
         self.active_gesture_future = None
         self.cancel_pending_timer()
-        if self.stop_requested:
+        if self.stop_requested and not custom:
             self.state = "idle"
             self.current_goal = ""
             self.last_message = "Route stopped."
@@ -542,11 +577,25 @@ class MemoryRouteRunner(Node):
         try:
             result = future.result()
         except Exception as exc:
+            if custom:
+                self.fail_custom_gesture(goal_name, f"Arm task result unknown: {exc}")
+                return
             self.pending_gestures = []
             self.get_logger().warn(f"Gesture {gesture} at {goal_name} failed: {exc}")
             self.finish_goal_arrival(f"Reached {goal_name}; gesture {gesture} failed; continuing.")
             return
 
+        if custom:
+            # The bridge's -1 response is its own UDP timeout, not a daemon terminal result.
+            if not result.success and result.sdk_ret == -1:
+                self.fail_custom_gesture(goal_name, f"Arm task outcome unknown: {result.message}")
+                return
+            self.custom_gesture_unresolved = False
+            if was_blocked:
+                return
+            if not result.success:
+                self.fail_custom_gesture(goal_name, f"Arm task failed: {result.message} (sdk_ret={result.sdk_ret})")
+                return
         if result.success:
             if self.pending_gestures:
                 next_gesture = self.pending_gestures.pop(0)
@@ -566,10 +615,21 @@ class MemoryRouteRunner(Node):
     def gesture_timeout_callback(self, future, goal_name, gesture):
         if future is not self.active_gesture_future:
             return
+        if gesture == "grab_pull" or gesture.startswith("arm_task"):
+            self.fail_custom_gesture(goal_name, "Arm task timed out; outcome unknown")
+            return
         self.active_gesture_future = None
         self.pending_gestures = []
         self.get_logger().warn(f"Gesture {gesture} at {goal_name} timed out; continuing route.")
         self.finish_goal_arrival(f"Reached {goal_name}; gesture {gesture} timed out; continuing.")
+
+    def fail_custom_gesture(self, goal_name, reason):
+        self.cancel_pending_timer()
+        self.pending_gestures = []
+        self.state = "blocked"
+        self.current_goal = goal_name
+        self.last_message = f"At {goal_name}: {reason}; route blocked."
+        self.get_logger().error(self.last_message)
 
     def finish_goal_arrival(self, message):
         if self.stop_requested:

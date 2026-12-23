@@ -51,24 +51,48 @@ struct ArbitrationResult {
 inline ArbitrationResult arbitrate_velocity(
     const Command& navigation, bool navigation_fresh,
     const RemoteAxes& remote, bool remote_fresh, bool remote_enabled,
-    float max_linear_speed, float max_angular_speed, float deadzone = .05f) {
+    float max_linear_speed, float max_angular_speed, float deadzone = .05f,
+    bool straight_only = false, float max_lateral_speed = .15f) {
   ArbitrationResult result;
   if (!std::isfinite(max_linear_speed) || !std::isfinite(max_angular_speed) ||
-      max_linear_speed <= 0 || max_angular_speed <= 0 ||
+      !std::isfinite(max_lateral_speed) ||
+      max_linear_speed <= 0 || max_angular_speed <= 0 || max_lateral_speed <= 0 ||
+      max_lateral_speed > .3f ||
       !std::isfinite(deadzone) || deadzone < 0 || deadzone >= 1) {
+    return result;
+  }
+  if (straight_only) {
+    if (remote_enabled && remote_fresh && remote.valid) {
+      result.remote_valid = true;
+      result.source = VelocitySource::Remote;
+      if (remote.ly >= deadzone && std::abs(remote.rx) < deadzone &&
+          std::abs(remote.ry) < deadzone) {
+        result.command[0] = std::clamp(remote.ly, 0.f, 1.f) * std::min(.12f, max_linear_speed);
+        result.remote_active = result.command[0] > 1e-5f;
+      }
+    }
     return result;
   }
   if (remote_enabled && remote_fresh && remote.valid) {
     const float vx = std::abs(remote.ly) < deadzone ? 0.f :
         std::clamp(remote.ly, -1.f, 1.f) * max_linear_speed;
-    // Match Unitree's existing gamepad mapping (positive stick-right means
-    // negative command yaw), as used by the SDK state-machine example.
+    // Match Unitree's state-machine example: positive stick-right is negative
+    // body-y and negative yaw.
+    const float vy = std::abs(remote.lx) < deadzone ? 0.f :
+        -std::clamp(remote.lx, -1.f, 1.f) * max_lateral_speed;
+    float yaw_axis = std::clamp(remote.rx, -1.f, 1.f);
+    // At the fixed 0.10 rad/s cap, make near-full pure turns reach the cap.
+    if (vx == 0.f && max_angular_speed == .1f && std::abs(yaw_axis) > .8f) {
+      const float magnitude = std::abs(yaw_axis);
+      const float calibrated = magnitude >= .95f ? 1.f : .8f + (magnitude - .8f) * (.2f / .15f);
+      yaw_axis = std::copysign(calibrated, yaw_axis);
+    }
     const float wz = std::abs(remote.rx) < deadzone ? 0.f :
-        -std::clamp(remote.rx, -1.f, 1.f) * max_angular_speed;
+        -yaw_axis * max_angular_speed;
     result.remote_valid = true;
-    result.remote_active = std::abs(vx) > 1e-5f || std::abs(wz) > 1e-5f;
+    result.remote_active = std::abs(vx) > 1e-5f || std::abs(vy) > 1e-5f || std::abs(wz) > 1e-5f;
     if (result.remote_active) {
-      result.command = {vx, 0.f, wz};
+      result.command = {vx, vy, wz};
       result.source = VelocitySource::Remote;
       return result;
     }

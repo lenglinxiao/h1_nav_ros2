@@ -50,6 +50,33 @@ def test_legacy_rviz_discovery_requires_one_exact_isolated_launch_group():
     assert launcher.select_unique_managed_rviz_pid([(123, 10, 10, command)]) is None
 
 
+def test_route_aware_supervisor_is_safe_to_close_but_unrelated_script_is_not():
+    supervisor = [
+        b"/bin/bash", str(Path(__file__).resolve().parents[2] / "scripts/ai_pc_start_rviz.sh").encode(),
+        b"online", b"unitree",
+    ]
+    assert launcher.is_managed_rviz_supervisor_command(supervisor)
+    assert not launcher.is_managed_rviz_supervisor_command([
+        b"/bin/bash", b"/tmp/ai_pc_start_rviz.sh", b"online", b"unitree",
+    ])
+    assert not launcher.is_managed_rviz_supervisor_command([
+        supervisor[0], supervisor[1], b"online", b"bad",
+    ])
+    assert not launcher.is_managed_rviz_supervisor_command([
+        b"python3", supervisor[1], b"online", b"unitree",
+    ])
+
+
+def test_discovery_prefers_supervisor_when_its_setsid_child_is_also_present():
+    supervisor = [
+        b"/bin/bash", str(Path(__file__).resolve().parents[2] / "scripts/ai_pc_start_rviz.sh").encode(),
+        b"online", b"unitree",
+    ]
+    child = [b"ros2", b"launch", b"h1_2_slam_bringup", b"h1_2_nav2_rviz.launch.py"]
+    candidates = [(123, 123, 123, supervisor), (124, 124, 124, child)]
+    assert launcher.select_unique_managed_rviz_pid(candidates) == 123
+
+
 @pytest.mark.parametrize("backend,rmw", [
     ("unitree", "rmw_cyclonedds_cpp"),
     ("policy", "rmw_fastrtps_cpp"),
@@ -62,6 +89,17 @@ def test_backend_selection(backend, rmw):
         assert 'FASTRTPS_DEFAULT_PROFILES_FILE="${WORKSPACE_DIR}/config/fastdds_ai_pc_policy.xml"' in script
         profile = Path(__file__).resolve().parents[2] / "config/fastdds_ai_pc_policy.xml"
         assert "192.168.123.99" in profile.read_text()
+
+
+def test_launcher_contains_route_priority_and_wifi_profiles():
+    script = (Path(__file__).resolve().parents[2] / "scripts/ai_pc_start_rviz.sh").read_text()
+    assert '192.168.123.164' in script
+    assert '192.168.8.11' in script
+    assert 'has_direct_route 192.168.123.164 enp43s0 192.168.123.' in script
+    assert 'has_direct_route 192.168.8.11 wlp0s20f3 192.168.8.' in script
+    assert 'config/cyclonedds_ai_pc_wifi.xml' in script
+    assert 'config/fastdds_ai_pc_policy_wifi.xml' in script
+    assert 'setsid ros2 launch' in script
 
 
 @pytest.mark.parametrize("uri", [

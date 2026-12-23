@@ -47,6 +47,14 @@ struct JointLimits {
     return limits;
   }
 
+  static JointLimits left_arm_defaults() {
+    JointLimits limits;
+    // h1_2.urdf 左臂限位。肩 roll / yaw / 腕 roll 与右臂镜像。
+    limits.lower = {-3.14, -0.38, -2.66, -0.95, -3.01, -0.4625, -1.27};
+    limits.upper = {1.57, 3.4, 3.01, 3.18, 2.75, 0.4625, 1.27};
+    return limits;
+  }
+
   void clamp(std::array<double, kArmJoints>& joints) const {
     for (size_t i = 0; i < kArmJoints; ++i) {
       joints[i] = clamp_joint(joints[i], lower[i], upper[i]);
@@ -69,17 +77,23 @@ using ArmPose = std::array<double, kArmJoints>;
 
 // 手型枚举
 enum class HandShape {
+  None,
   Open,
-  Fist
+  Fist,
+  Initial
 };
 
 // 动作段描述
 struct MotionSegment {
-  ArmPose target_pose;           // 目标姿势
+  ArmPose target_pose;           // 右臂目标
   double nominal_duration;       // 名义用时（秒）
   HandShape hand_shape;          // 手型
+  bool command_left;             // 为真时左臂插值到 left_target，否则保持起始角
+  ArmPose left_target;
 
-  MotionSegment() : target_pose{}, nominal_duration(1.0), hand_shape(HandShape::Open) {}
+  MotionSegment()
+      : target_pose{}, nominal_duration(1.0), hand_shape(HandShape::None),
+        command_left(false), left_target{} {}
 };
 
 // 轨迹生成参数
@@ -91,6 +105,7 @@ struct TrajectoryConfig {
   double max_joint_velocity;     // 关节最大速度（rad/s）
 
   JointLimits limits;
+  JointLimits left_limits;
 
   std::array<JointGains, kArmJoints> right_arm_gains;
   std::array<JointGains, kArmJoints> left_arm_gains;
@@ -102,7 +117,8 @@ struct TrajectoryConfig {
       handback_duration(2.0),
       abort_handback_duration(1.0),
       max_joint_velocity(0.5),
-      limits(JointLimits::right_arm_defaults()) {
+      limits(JointLimits::right_arm_defaults()),
+      left_limits(JointLimits::left_arm_defaults()) {
     // 默认增益：参考官方例程
     for (int i = 0; i < 3; ++i) {
       right_arm_gains[i] = JointGains(120.0, 2.0);
@@ -126,7 +142,7 @@ struct FrameCommand {
   double weight;
   HandShape hand_shape;
 
-  FrameCommand() : right_arm{}, left_arm{}, waist(0.0), weight(0.0), hand_shape(HandShape::Open) {}
+  FrameCommand() : right_arm{}, left_arm{}, waist(0.0), weight(0.0), hand_shape(HandShape::None) {}
 };
 
 // 轨迹生成器
@@ -152,12 +168,22 @@ public:
       double start_waist,
       const MotionSegment& segment) const {
 
-    // 裁剪目标到限位范围
     ArmPose clamped_target = segment.target_pose;
     config_.limits.clamp(clamped_target);
+    ArmPose clamped_left = start_left;
+    if (segment.command_left) {
+      clamped_left = segment.left_target;
+      config_.left_limits.clamp(clamped_left);
+    }
 
-    const double actual_duration = compute_actual_duration(start_right, clamped_target, segment.nominal_duration);
-    const int num_frames = static_cast<int>(std::ceil(actual_duration / config_.control_period));
+    double actual_duration = compute_actual_duration(
+        start_right, clamped_target, segment.nominal_duration);
+    if (segment.command_left) {
+      actual_duration = std::max(
+          actual_duration,
+          compute_actual_duration(start_left, clamped_left, segment.nominal_duration));
+    }
+    const int num_frames = std::max(2, 1 + static_cast<int>(std::ceil(actual_duration / config_.control_period)));
 
     std::vector<FrameCommand> frames;
     frames.reserve(num_frames);
@@ -169,9 +195,11 @@ public:
       FrameCommand cmd;
       for (size_t j = 0; j < kArmJoints; ++j) {
         cmd.right_arm[j] = start_right[j] + s * (clamped_target[j] - start_right[j]);
+        cmd.left_arm[j] = segment.command_left
+            ? start_left[j] + s * (clamped_left[j] - start_left[j])
+            : start_left[j];
       }
-      cmd.left_arm = start_left;  // 左臂保持不动
-      cmd.waist = start_waist;    // 腰保持不动
+      cmd.waist = start_waist;    // 腰保持实测角，不跟 ONNX 抢腰
       cmd.weight = 1.0;            // 段落执行时权重保持1
       cmd.hand_shape = segment.hand_shape;
 
@@ -213,15 +241,25 @@ public:
   // 计算总时长（用于超时检查）
   double compute_total_duration(
       const ArmPose& initial_right,
-      const std::vector<MotionSegment>& segments) const {
+      const std::vector<MotionSegment>& segments,
+      const ArmPose& initial_left = {}) const {
 
     double total = config_.takeover_duration + config_.handback_duration;
 
     ArmPose current = initial_right;
+    ArmPose current_left = initial_left;
     for (const auto& seg : segments) {
       ArmPose clamped = seg.target_pose;
       config_.limits.clamp(clamped);
-      total += compute_actual_duration(current, clamped, seg.nominal_duration);
+      double duration = compute_actual_duration(current, clamped, seg.nominal_duration);
+      if (seg.command_left) {
+        ArmPose clamped_left = seg.left_target;
+        config_.left_limits.clamp(clamped_left);
+        duration = std::max(
+            duration, compute_actual_duration(current_left, clamped_left, seg.nominal_duration));
+        current_left = clamped_left;
+      }
+      total += duration;
       current = clamped;
     }
 
